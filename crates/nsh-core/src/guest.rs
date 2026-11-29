@@ -40,8 +40,12 @@
 //!     const [first, ...own] = location.hash.slice(1).split("&");
 //!     const nonce = first.startsWith("nsh-guest=") ? first.slice(10) : null;
 //!     if (nonce !== null) history.replaceState(history.state, "",
-//!       location.pathname + location.search + (own.length ? "#" + own.join("&") : ""));
+//!       location.href.split("#")[0] + (own.length ? "#" + own.join("&") : ""));
 //!     ```
+//!     The absolute URL, not `location.pathname`: a relative one resolves
+//!     against a `<base href>` before the script, and a path that starts
+//!     with `//` reads as another host (either throws `SecurityError` and
+//!     leaves the nonce in place).
 //!   - The guest's URL answers the document itself (200): an HTTP redirect
 //!     keeps the fragment, so its target would hold the nonce. Within its
 //!     own origin, the document's navigation timing entry keeps the URL as
@@ -527,9 +531,11 @@ impl Bucket {
     /// Refills for the time since the last refill, at `per_second` up to
     /// `burst` messages. A clock that goes backwards does not refill (and
     /// does not move the reference back). A full bucket keeps nothing more:
-    /// this is the usual token bucket, which admits exactly what the
-    /// generic cell rate algorithm does (never more than the burst and
-    /// the rate allow). A sender that checks less often than the rate
+    /// this is the usual token bucket, which on whole-millisecond arrivals
+    /// admits exactly what the generic cell rate algorithm does (between
+    /// them it credits only whole milliseconds, so it is at most a
+    /// millisecond late, never early, and never admits more than the burst
+    /// and the rate allow). A sender that checks less often than the rate
     /// loses what overflows a small burst: at a burst of 1 and 999 a
     /// second, one message a millisecond gets 500 a second through.
     fn refill(&mut self, now: Duration, burst: u32, per_second: u32) {

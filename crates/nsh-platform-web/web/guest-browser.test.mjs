@@ -34,7 +34,7 @@ const [nshFirst, ...nshOwn] = location.hash.slice(1).split("&");
 const nonce = nshFirst.startsWith("nsh-guest=") ? nshFirst.slice(10) : null;
 let next = null;`;
 const SCRUB = `
-if (nonce !== null) history.replaceState(history.state, "", location.pathname + location.search + (nshOwn.length ? "#" + nshOwn.join("&") : ""));`;
+if (nonce !== null) history.replaceState(history.state, "", location.href.split("#")[0] + (nshOwn.length ? "#" + nshOwn.join("&") : ""));`;
 const TAKE = `
 let port;
 const onPort = (f) => addEventListener("message", (e) => {
@@ -167,13 +167,31 @@ addEventListener("message", (e) => {
 const HASH_PROBE = `<!doctype html><title>hash</title><script>${TAKE_PORT}
 onPort((port) => port.postMessage({ kind: "hash", hash: location.hash }));
 </script>`;
-// R3-LOW-2: each document says hello, sends an invalid message, then hands
-// the next nonce on to its replacement.
+// R4-LOW-1: the bootstrap's scrub where a relative URL would resolve
+// elsewhere: a <base href> before the script (/scrub-base), or a path that
+// starts with "//" (//scrub-slash). It reports the scrubbed fragment and
+// whether the scrub threw.
+const SCRUB_PROBE = (head) => `<!doctype html>${head}<title>scrub</title><script>${READ_NONCE}
+let scrubError = null;
+try { ${SCRUB} } catch (e) { scrubError = e.name; }
+${TAKE}
+onPort((port) => port.postMessage({ kind: "scrub", hash: location.hash, error: scrubError }));
+</script>`;
+// R3-LOW-2 / R4-LOW-2: each document says hello, sends a valid message and
+// an invalid one, then hands the next nonce on to its replacement, about
+// every 50 ms for 2 s. The first two send nothing: their loads spend the
+// load burst while the message burst stays full, so from the third on a
+// document's messages could bring its load report early (they must wait
+// for it, and the invalid ones never bring it).
 const FORWARD_LOADS = `<!doctype html><title>forward loads</title><script>${TAKE_PORT_UNSCRUBBED}
 const n = Number(new URLSearchParams(location.search).get("n")) || 0;
 onPort(async (port) => {
-  port.postMessage(undefined);
+  if (n >= 2) {
+    port.postMessage({ kind: "hop", n });
+    port.postMessage(undefined);
+  }
   ${waitNext.replace("500", "60")}
+  await new Promise((r) => setTimeout(r, 50));
   if (n < 40) location.replace("/forward-loads?n=" + (n + 1) + "#nsh-guest=" + (next ?? nonce));
 });
 </script>`;
@@ -369,11 +387,18 @@ const cases = {
     make(2, "/hash-probe#nsh-guest=attacker&x=1", 60, true);
     await until(() => found(2, "hash"));
   },
+  async scrubedge() {
+    make(2, location.origin + "/scrub-base#t3-theme=dark", 60, true);
+    make(3, location.origin + "//scrub-slash#t3-theme=dark&x=1", 260, true);
+    await until(() => found(2, "scrub") && found(3, "scrub"));
+  },
   async forwardloads() {
     make(2, "/forward-loads?n=0", 60, true, 2, 1);
     await pause(2300);
     out.loads = calls.filter((c) => c.t === "load").length;
     out.messages = calls.filter((c) => c.t === "msg").length;
+    // Each delivered message came after its document's load report.
+    out.early = calls.filter((c, i) => c.t === "msg" && !calls.slice(0, i).some((l) => l.t === "load" && l.g === c.g)).length;
   },
   async redirect() {
     window.__onLoad = (id, g) => { p.view(id)._guest.post(g, '{"secret":"THREAD_TOOL_RESULT"}'); };
@@ -504,7 +529,8 @@ async function fixtures(nsh) {
       "/race-a": new URL(req.url, "http://x").searchParams.get("step") === "2" ? TAKER("/hang") : RACE_A,
       "/race-b": TAKER("/hang"), "/echo": ECHO, "/self-nav": SELF_NAV,
       "/rot-a": ROT_A, "/rot-b": TAKER(""), "/back-a": BACK_A, "/back-c": BACK_C,
-      "/hash-probe": HASH_PROBE, "/pre-a": PRE_A, "/pre-b": TAKER(""), "/forward-loads": FORWARD_LOADS, "/evil": EVIL,
+      "/hash-probe": HASH_PROBE, "/pre-a": PRE_A, "/pre-b": TAKER(""), "/forward-loads": FORWARD_LOADS,
+      "/scrub-base": SCRUB_PROBE('<base href="https://other.example/">'), "//scrub-slash": SCRUB_PROBE(""), "/evil": EVIL,
     }[route];
     const name = route === "/host.html" ? "host" : route.slice(1).replace(/[^a-z0-9]/g, "") || "root";
     const reply = () => {
@@ -665,12 +691,24 @@ test("guests in Chromium", { skip: !chromium, timeout: 240000 }, async (t) => {
       assert.equal(JSON.parse(probe.d).hash, "#x=1");
     });
 
+    await t.test("the bootstrap's scrub works under a <base href> and a path starting with //", async () => {
+      const out = await run("scrubedge");
+      assert.ok(guestRequests("//scrub-slash").length === 1, "the // path reached the server as is");
+      const probe = (id) => JSON.parse(out.calls.find((c) => c.id === id && c.t === "msg" && kind(c) === "scrub").d);
+      assert.deepEqual({ base: probe(2), slash: probe(3) }, {
+        base: { kind: "scrub", hash: "#t3-theme=dark", error: null },
+        slash: { kind: "scrub", hash: "#t3-theme=dark&x=1", error: null },
+      });
+    });
+
     await t.test("messages never report a load past the load pacing", async () => {
       const out = await run("forwardloads");
-      assert.equal(out.messages, 0, "invalid messages are dropped");
-      // Burst 2 at 1/s allows 4 in 2.3 s.
+      // Burst 2 at 1/s allows 4 in 2.3 s; only the valid messages of
+      // reported documents get through, after their report.
       assert.ok(out.loads <= 4, `nsh_guest_load calls in 2.3 s: ${out.loads} (burst 2, 1/s)`);
-      t.diagnostic(`forward loads: ${out.loads} load reports in 2.3 s`);
+      assert.ok(out.messages <= out.loads, `${out.messages} messages for ${out.loads} reported documents`);
+      assert.equal(out.early, 0, "no message before its document's load report");
+      t.diagnostic(`forward loads: ${out.loads} load reports, ${out.messages} messages in 2.3 s, ${guestRequests("/forward-loads").length} documents`);
     });
 
     await t.test("an HTTP redirect of the guest's URL hands its target the nonce (why the URL must answer directly)", async () => {
