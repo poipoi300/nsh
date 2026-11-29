@@ -903,7 +903,7 @@ impl PasteEvent {
                 units <= Self::URI_UNITS_LIMIT
             })
             .count();
-        self.dropped.uris += self.uris.len() - kept;
+        self.dropped.uris = self.dropped.uris.saturating_add(self.uris.len() - kept);
         self.uris.truncate(kept);
     }
 
@@ -966,6 +966,11 @@ mod paste_tests {
         let mut paste = with_uris(vec!["file:///a".into()]);
         paste.bound_uris();
         assert!(!paste.dropped.any() && paste.uris.len() == 1);
+        // Left out on top of a count already at the most there is.
+        let mut paste = with_uris(vec!["file:///a".to_owned(); PasteEvent::URIS_LIMIT + 1]);
+        paste.dropped.uris = usize::MAX;
+        paste.bound_uris();
+        assert_eq!(paste.dropped.uris, usize::MAX);
     }
 
     #[test]
