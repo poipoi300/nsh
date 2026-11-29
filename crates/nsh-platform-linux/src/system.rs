@@ -1482,49 +1482,77 @@ fn read_clipboard_image(surface: &Rc<Surface>, id: u32, has_only: bool) {
     });
 }
 
-/// What `board` holds, read as the user pastes into an input (`onPaste`):
-/// its text, its image (as PNG) and its local files' `file:` URIs. GTK
-/// reads a clipboard asynchronously: `done` gets it once read.
-pub(crate) fn read_pasted(
-    board: gdk::Clipboard,
-    done: impl FnOnce(nsh_core::PasteEvent) + 'static,
-) {
+/// How many times a paste reads the clipboard ([`read_pasted`]) when another
+/// app copied while it read.
+const PASTE_READS: usize = 3;
+
+/// What `widget`'s clipboard holds, read as the user pastes into it
+/// (`onPaste`): its text, its HTML, its image (as PNG) and its local files'
+/// `file:` URIs. GTK reads a clipboard asynchronously, a flavor at a time:
+/// a read during which the clipboard changed (another app copied) is
+/// dropped and the new content read in its place, [`PASTE_READS`] times at
+/// most, so all of one paste's flavors come from one copy. `done` gets the
+/// paste once read, unless `widget` left its window by then.
+pub(crate) fn read_pasted(widget: &gtk::Widget, done: impl FnOnce(nsh_core::PasteEvent) + 'static) {
+    let board = widget.clipboard();
+    let target = widget.downgrade();
+    glib::spawn_future_local(async move {
+        for _ in 0..PASTE_READS {
+            let changed = Rc::new(Cell::new(false));
+            let handler = board.connect_changed({
+                let changed = changed.clone();
+                move |_| changed.set(true)
+            });
+            let paste = read_clipboard_once(&board).await;
+            board.disconnect(handler);
+            if changed.get() {
+                continue;
+            }
+            if target.upgrade().is_some_and(|w| w.root().is_some()) {
+                done(paste);
+            }
+            return;
+        }
+        log::debug!("linux: the clipboard changed during each of {PASTE_READS} paste reads");
+    });
+}
+
+/// One read of everything `board` holds that a paste reports.
+async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
     let types = board.formats().union_deserialize_types();
     let has_html = board.formats().contain_mime_type("text/html");
     let (has_image, has_files) = (
         types.contains_type(gdk::Texture::static_type()),
         types.contains_type(gdk::FileList::static_type()),
     );
-    glib::spawn_future_local(async move {
-        let text = board.read_text_future().await.ok().flatten();
-        let mut paste = nsh_core::PasteEvent::new(text.map(|t| t.to_string()).unwrap_or_default());
-        if has_html {
-            paste.html = read_html(&board).await.unwrap_or_default();
-        }
-        if has_files
-            && let Ok(value) = board
-                .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
-                .await
-            && let Ok(list) = value.get::<gdk::FileList>()
-        {
-            paste.uris = list
-                .files()
-                .into_iter()
-                .filter(|file| file.path().is_some_and(|path| path.is_absolute()))
-                .map(|file| file.uri().to_string())
-                .collect();
-        }
-        // A file list's icon is no image of the user's.
-        if has_image
-            && paste.uris.is_empty()
-            && let Ok(Some(texture)) = board.read_texture_future().await
-        {
-            paste.files.push(nsh_core::PastedFile::image(
-                texture.save_to_png_bytes().to_vec(),
-            ));
-        }
-        done(paste);
-    });
+    let text = board.read_text_future().await.ok().flatten();
+    let mut paste = nsh_core::PasteEvent::new(text.map(|t| t.to_string()).unwrap_or_default());
+    if has_html {
+        paste.html = read_html(board).await.unwrap_or_default();
+    }
+    if has_files
+        && let Ok(value) = board
+            .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
+            .await
+        && let Ok(list) = value.get::<gdk::FileList>()
+    {
+        paste.uris = list
+            .files()
+            .into_iter()
+            .filter(|file| file.path().is_some_and(|path| path.is_absolute()))
+            .map(|file| file.uri().to_string())
+            .collect();
+    }
+    // A file list's icon is no image of the user's.
+    if has_image
+        && paste.uris.is_empty()
+        && let Ok(Some(texture)) = board.read_texture_future().await
+    {
+        paste.files.push(nsh_core::PastedFile::image(
+            texture.save_to_png_bytes().to_vec(),
+        ));
+    }
+    paste
 }
 
 /// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
@@ -1689,6 +1717,112 @@ mod tests {
                 assert!(blocks_activation(&surface.root));
             });
             assert!(!blocks_activation(&surface.root));
+        });
+    }
+
+    /// Content of a copy with plain text and HTML.
+    fn copied(text: &str, html: &'static str) -> gdk::ContentProvider {
+        gdk::ContentProvider::new_union(&[
+            gdk::ContentProvider::for_value(&text.to_value()),
+            gdk::ContentProvider::for_bytes(
+                "text/html",
+                &glib::Bytes::from_static(html.as_bytes()),
+            ),
+        ])
+    }
+
+    /// A text view in a window that is never shown (it has a root), and
+    /// what its pastes read.
+    fn paste_target() -> (
+        gtk::Window,
+        gtk::TextView,
+        Rc<RefCell<Vec<nsh_core::PasteEvent>>>,
+    ) {
+        let window = gtk::Window::new();
+        let view = gtk::TextView::new();
+        window.set_child(Some(&view));
+        (window, view, Rc::default())
+    }
+
+    fn read_into(view: &gtk::TextView, read: &Rc<RefCell<Vec<nsh_core::PasteEvent>>>) {
+        let read = read.clone();
+        read_pasted(view.upcast_ref(), move |paste| {
+            read.borrow_mut().push(paste)
+        });
+    }
+
+    #[test]
+    fn a_paste_reads_text_and_html_of_one_copy() {
+        crate::gtk_test::run(|| {
+            let (window, view, read) = paste_target();
+            let board = view.clipboard();
+            board
+                .set_content(Some(&copied("plain é", "<p data-x=\"1\">rich é</p>")))
+                .unwrap();
+            read_into(&view, &read);
+            assert!(crate::gtk_test::wait_until(|| !read.borrow().is_empty()));
+            let paste = read.borrow()[0].clone();
+            assert_eq!(
+                (paste.text.as_str(), paste.html.as_str()),
+                ("plain é", "<p data-x=\"1\">rich é</p>")
+            );
+            // A copy without HTML: empty HTML.
+            board.set_text("only text");
+            read_into(&view, &read);
+            assert!(crate::gtk_test::wait_until(|| read.borrow().len() == 2));
+            let paste = read.borrow()[1].clone();
+            assert_eq!(
+                (paste.text.as_str(), paste.html.as_str()),
+                ("only text", "")
+            );
+            window.destroy();
+        });
+    }
+
+    /// Another copy while a paste reads: the paste is all of the new copy,
+    /// never the old copy's text with the new one's HTML.
+    #[test]
+    fn a_copy_during_a_paste_read_restarts_it_on_the_new_content() {
+        crate::gtk_test::run(|| {
+            let (window, view, read) = paste_target();
+            let board = view.clipboard();
+            board
+                .set_content(Some(&copied("first", "<b>first</b>")))
+                .unwrap();
+            read_into(&view, &read);
+            // The read starts (its first flavor asked for), then the
+            // clipboard changes before it ends.
+            glib::MainContext::default().iteration(false);
+            assert!(read.borrow().is_empty(), "the read ended in one iteration");
+            board
+                .set_content(Some(&copied("second", "<b>second</b>")))
+                .unwrap();
+            assert!(crate::gtk_test::wait_until(|| !read.borrow().is_empty()));
+            // Nothing else arrives.
+            crate::gtk_test::wait_until(|| false);
+            let read = read.borrow();
+            assert_eq!(read.len(), 1);
+            assert_eq!(
+                (read[0].text.as_str(), read[0].html.as_str()),
+                ("second", "<b>second</b>")
+            );
+            window.destroy();
+        });
+    }
+
+    /// A paste whose input left its window before the clipboard was read
+    /// reports nothing.
+    #[test]
+    fn a_paste_read_for_a_removed_input_is_dropped() {
+        crate::gtk_test::run(|| {
+            let (window, view, read) = paste_target();
+            view.clipboard()
+                .set_content(Some(&copied("x", "<i>x</i>")))
+                .unwrap();
+            read_into(&view, &read);
+            window.set_child(None::<&gtk::Widget>);
+            assert!(!crate::gtk_test::wait_until(|| !read.borrow().is_empty()));
+            window.destroy();
         });
     }
 

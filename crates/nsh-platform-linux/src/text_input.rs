@@ -375,7 +375,7 @@ impl Ctx {
         if view.state().events.contains(EventKind::Paste) {
             let id = view.id();
             let surface = Rc::downgrade(&surface);
-            crate::system::read_pasted(widget.clipboard(), move |paste| {
+            crate::system::read_pasted(widget, move |paste| {
                 if let Some(surface) = surface.upgrade() {
                     surface.event(id, EventKind::Paste, EventPayload::Paste(Box::new(paste)));
                 }

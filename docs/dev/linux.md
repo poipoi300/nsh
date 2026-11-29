@@ -167,6 +167,10 @@ bubble back up. What NSH adds:
 `onKeyPress` reports what UIKit's does: the typed text (`"Enter"` for a line break), `"Backspace"` for a deletion (in
 an empty input too), and `"Escape"`, as on macOS. Pasted and undone text, and the deletion of a selection typed over,
 report nothing: the key being handled is kept until the main loop is idle, and `paste-clipboard` marks the paste.
+`onPaste` reads the clipboard when the user pastes (`system::read_pasted`), asynchronously, one flavor after the
+other (text, HTML as UTF-8 or UTF-16 with a byte order mark, files, an image): a read during which the clipboard
+changed (another app copied) is dropped and the new content read again, three times at most, so one paste's text and
+HTML always come from one copy; a read that ends after its input left the window reports nothing.
 
 ### Custom Rust views
 
