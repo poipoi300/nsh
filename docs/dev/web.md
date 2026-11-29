@@ -982,6 +982,15 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
   image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden
   (`Image.getSize` / `prefetch`: under Networking). `onProgress` is not reported.
+- **Sandboxed guests** (`sandboxed_guest`, `nsh_core::guest`) are a web view's `<iframe>` driven by NSH's relay
+  (`nshGuestRelay` in `web/nsh.js`, a checked copy of `nsh-core/src/guest_relay.js`; `op_guest`): sandbox
+  `allow-scripts allow-forms` at most (never `allow-same-origin`, popups, top navigation, modals or downloads), no
+  referrer, credentialless where the browser has it. The relay accepts messages only from that frame's window (origin
+  `null`) or from the `MessagePort` it gives each guest document at its load (`"nsh-guest-port"`), numbers documents as
+  they load, measures focus (`document.activeElement` is the frame) and transient activation, caps size and rate, and
+  hands each message's bytes to `nsh_guest_message`, where the core's ingress gate runs on its length before it is
+  copied or queued (`src/guest.rs`). Replies (`GuestPost`) go only to the port of the document they name.
+  `guest-browser.test.mjs` checks this in headless Chromium.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches

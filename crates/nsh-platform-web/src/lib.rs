@@ -37,6 +37,7 @@ mod encode;
 mod event;
 mod ffi;
 mod filesystem;
+mod guest;
 mod net;
 mod shader;
 mod storage;
@@ -481,6 +482,8 @@ fn page() -> Environment {
         reads_active_descendants: true,
         // `nsh.js` `renderCanvas`: a 2D canvas of the page's own.
         canvas_render: true,
+        // `nsh.js` `op_guest`: NSH's relay and an opaque sandboxed frame.
+        sandboxed_guests: true,
         ..Environment::default()
     })
 }
@@ -1214,6 +1217,43 @@ pub unsafe extern "C" fn nsh_event(
         return pump();
     };
     send(|app| app.control.dispatch_event(id, kind, payload))
+}
+
+/// A message the guest relay of view `id` forwarded from its document
+/// `generation`: `flags` ([`guest::FOCUSED`], [`guest::ACTIVATED`],
+/// [`guest::WINDOW`]) and its JSON text at `ptr..ptr + len`. The guest's
+/// ingress gate runs on `len` before the text is copied; nothing is queued
+/// for the engine unless it was admitted.
+///
+/// # Safety
+///
+/// `ptr..ptr + len` is memory from [`nsh_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nsh_guest_message(
+    id: u32,
+    generation: f64,
+    flags: u32,
+    ptr: *const u8,
+    len: usize,
+) -> f64 {
+    let payload = guest::message(id, generation, flags, len, || {
+        // SAFETY: guaranteed by the caller.
+        unsafe { string(ptr, len) }
+    });
+    match payload {
+        Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
+        None => pump(),
+    }
+}
+
+/// The guest relay of view `id` gave a newly loaded document its port and
+/// numbered it `generation`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_guest_load(id: u32, generation: f64) -> f64 {
+    match guest::load(id, generation) {
+        Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
+        None => pump(),
+    }
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:

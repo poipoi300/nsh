@@ -1050,6 +1050,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         MountItem::Remove { id } => out.item("r").num(*id).end(),
         MountItem::Delete { id } => {
             forget_view(*id);
+            crate::guest::forget(*id);
             out.item("d").num(*id).end();
         }
         MountItem::Frame { id, frame } => {
@@ -1383,6 +1384,22 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .end();
         }
         MountItem::NativeProps { id, props } => match props {
+            NativeProps::WebView(w) if w.guest.is_some() => {
+                // A guest: NSH's relay loads it (`op_guest`), never as a page.
+                let Some(guest) = &w.guest else { return };
+                crate::guest::register(*id, &guest.channel);
+                let options = &guest.options;
+                out.item("guest")
+                    .num(*id)
+                    .str(&guest.url)
+                    .str(&options.title)
+                    .str(&options.permissions.sandbox())
+                    .str(&options.permissions.allow())
+                    .num(options.ingress.max_message_bytes as f64)
+                    .num(options.ingress.burst)
+                    .num(options.ingress.per_second)
+                    .end();
+            }
             NativeProps::WebView(w) => {
                 let (url, html, base) = match &w.source {
                     WebSource::Uri(u) => (Some(&**u), None, None),
@@ -1497,6 +1514,14 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         Command::GoBack => out.item("cmd").num(id).str("goBack").end(),
         Command::GoForward => out.item("cmd").num(id).str("goForward").end(),
         Command::PostMessage(m) => out.item("cmd").num(id).str("postMessage").str(m).end(),
+        Command::GuestPost { generation, data } => {
+            out.item("cmd")
+                .num(id)
+                .str("guestPost")
+                .num(*generation as f64)
+                .str(data)
+                .end();
+        }
         Command::InjectJavaScript(s) => {
             out.item("cmd").num(id).str("injectJavaScript").str(s).end();
         }

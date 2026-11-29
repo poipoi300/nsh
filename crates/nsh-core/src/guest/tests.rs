@@ -258,3 +258,27 @@ fn activation_never_comes_without_focus() {
     assert_eq!(wire::generation_field(&payload), Some(g));
 }
 
+#[test]
+fn the_web_runtime_carries_the_relay_unchanged() {
+    // `web/nsh.js` ships as one module, so it carries a copy of the relay
+    // between markers; this keeps it identical to `RELAY_SCRIPT`. (Off a
+    // checkout, as a published crate, there is no copy to check.)
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../nsh-platform-web/web/nsh.js");
+    let Ok(runtime) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let begin = "// BEGIN nsh_core::guest::RELAY_SCRIPT";
+    let end = "// END nsh_core::guest::RELAY_SCRIPT";
+    let start = runtime
+        .find(begin)
+        .expect("the relay's start marker in nsh.js");
+    let start = start + runtime[start..].find('\n').unwrap() + 1;
+    let start = start + runtime[start..].find('\n').unwrap() + 1;
+    let stop = runtime.find(end).expect("the relay's end marker in nsh.js");
+    assert_eq!(
+        &runtime[start..stop],
+        RELAY_SCRIPT,
+        "nsh.js's relay differs from guest_relay.js: copy it again"
+    );
+}
