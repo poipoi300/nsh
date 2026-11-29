@@ -1254,9 +1254,10 @@ pub unsafe extern "C" fn nsh_event(
     send(|app| app.control.dispatch_event(id, kind, payload))
 }
 
-/// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:
-/// [{ name, type, size }], uris }` and the files' bytes one after the other
-/// (they never cross as JS strings).
+/// `onPaste` of input `id`: what the user pasted, as JSON `{ text, html,
+/// files: [{ name, type, size }], uris }` and the files' bytes one after the
+/// other (they never cross as JS strings), read from one `paste` event
+/// ([`event::paste`]).
 ///
 /// # Safety
 ///
@@ -1279,39 +1280,7 @@ pub unsafe extern "C" fn nsh_paste(
         unsafe { std::slice::from_raw_parts(data, data_len) }
     };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let text = |v: &serde_json::Value, k: &str| {
-        v.get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let mut paste = nsh_core::PasteEvent::new(text(&value, "text"));
-    paste.html = text(&value, "html");
-    let mut at = 0usize;
-    for file in value
-        .get("files")
-        .and_then(|f| f.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let size = file.get("size").and_then(|s| s.as_u64()).unwrap_or(0) as usize;
-        let Some(part) = bytes.get(at..at + size) else {
-            break;
-        };
-        at += size;
-        paste.files.push(nsh_core::PastedFile::new(
-            text(file, "name"),
-            text(file, "type"),
-            part.to_vec(),
-        ));
-    }
-    paste.uris = value
-        .get("uris")
-        .and_then(|u| u.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|u| u.as_str().map(str::to_owned))
-        .collect();
+    let paste = event::paste(&value, bytes);
     send(|app| {
         app.control
             .dispatch_event(id, EventKind::Paste, EventPayload::Paste(Box::new(paste)))

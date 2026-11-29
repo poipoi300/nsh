@@ -166,3 +166,53 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
     // as the primary button.
     assert!(payload(EventKind::MouseUp, json!({ "button": "side" })).is_none());
 }
+
+/// One `paste` event's flavors reach the core together, as the browser
+/// gave them (`event::paste`): plain text and HTML byte for byte, either
+/// empty when the clipboard held none, files cut from the bytes in order.
+#[test]
+fn a_paste_carries_its_text_and_html_together() {
+    use crate::event::paste;
+
+    let html =
+        "<meta charset=\"utf-8\"><div data-t3-context-fragment=\"%7B%7D\"><p>é <b>x</b></p></div>";
+    let both = paste(
+        &json!({ "text": "é x\r\n", "html": html, "files": [], "uris": [] }),
+        &[],
+    );
+    assert_eq!((both.text.as_str(), both.html.as_str()), ("é x\r\n", html));
+    assert!(both.files.is_empty() && both.uris.is_empty());
+
+    let html_only = paste(&json!({ "text": "", "html": html }), &[]);
+    assert_eq!(
+        (html_only.text.as_str(), html_only.html.as_str()),
+        ("", html)
+    );
+    let text_only = paste(&json!({ "text": "plain", "html": "" }), &[]);
+    assert_eq!(
+        (text_only.text.as_str(), text_only.html.as_str()),
+        ("plain", "")
+    );
+
+    let files = paste(
+        &json!({
+            "text": "", "html": "",
+            "files": [
+                { "name": "a.png", "type": "image/png", "size": 2 },
+                { "name": "b.png", "type": "image/png", "size": 1 },
+                { "name": "c.png", "type": "image/png", "size": u64::MAX }
+            ],
+            "uris": ["file:///tmp/a.png"]
+        }),
+        &[1, 2, 3],
+    );
+    let parts: Vec<_> = files
+        .files
+        .iter()
+        .map(|f| (f.name.as_str(), f.data.clone()))
+        .collect();
+    // The third file's size runs past the bytes (and past `usize`): it ends
+    // the files.
+    assert_eq!(parts, [("a.png", vec![1, 2]), ("b.png", vec![3])]);
+    assert_eq!(files.uris, ["file:///tmp/a.png"]);
+}

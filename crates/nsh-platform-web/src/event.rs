@@ -10,6 +10,48 @@ use nsh_core::{
     geometry::{DevicePixels, point, size},
 };
 
+/// A paste as `nsh_paste` gets it: `value`, the JSON `{ text, html, files:
+/// [{ name, type, size }], uris }` `web/nsh.js` reads from one `paste`
+/// event's `clipboardData`, and the files' bytes one after the other. Its
+/// plain text and HTML stay as the browser gave them, together (the HTML
+/// untrusted, unread here); a file whose bytes are missing ends the files.
+pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteEvent {
+    let text = |v: &serde_json::Value, k: &str| {
+        v.get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut paste = nsh_core::PasteEvent::new(text(value, "text"));
+    paste.html = text(value, "html");
+    let mut at = 0usize;
+    for file in value
+        .get("files")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let size = file.get("size").and_then(|s| s.as_u64()).unwrap_or(0) as usize;
+        let Some(part) = at.checked_add(size).and_then(|end| bytes.get(at..end)) else {
+            break;
+        };
+        at += size;
+        paste.files.push(nsh_core::PastedFile::new(
+            text(file, "name"),
+            text(file, "type"),
+            part.to_vec(),
+        ));
+    }
+    paste.uris = value
+        .get("uris")
+        .and_then(|u| u.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.as_str().map(str::to_owned))
+        .collect();
+    paste
+}
+
 /// `value`, the JSON payload of a `kind` event, as the core takes it.
 /// `None` when the payload names something this build does not know, such as
 /// a mouse button's name it cannot report: the event is dropped rather than
