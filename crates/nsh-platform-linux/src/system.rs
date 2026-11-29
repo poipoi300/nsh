@@ -2122,15 +2122,12 @@ mod tests {
         });
     }
 
-    /// Invalid UTF-8 cannot hide from the count (review round 2): a flood
-    /// of stray continuation bytes after `<p>` stops the read in its first
-    /// chunk, as valid text does, however long the copy.
+    /// Invalid UTF-8 cannot hide from the read's bounds (review round 2):
+    /// a flood of stray continuation bytes after `<p>` stops the read in its
+    /// first chunk, as valid text does, however long the copy. The count and
+    /// the byte ceiling each stop it on their own.
     #[test]
     fn stray_continuation_bytes_stop_the_html_read() {
-        let mut units = HtmlUnits::default();
-        let mut flood = b"<p>".to_vec();
-        flood.extend(std::iter::repeat_n(0x80u8, 10));
-        assert_eq!(units.count(&flood), 13);
         crate::gtk_test::run(|| {
             let mut flood = b"<p>".to_vec();
             flood.extend(std::iter::repeat_n(0x80u8, 8 * HTML_CHUNK));
@@ -2205,6 +2202,11 @@ mod tests {
         assert_eq!(units.count(&read), 7);
         read.extend_from_slice(&euro[1..]);
         assert_eq!(units.count(&read), 8);
+        // A stray continuation byte is a U+FFFD each.
+        let mut units = HtmlUnits::default();
+        let mut flood = b"<p>".to_vec();
+        flood.extend(std::iter::repeat_n(0x80u8, 10));
+        assert_eq!(units.count(&flood), 13);
         // UTF-16: a byte order mark decides, once two bytes are there.
         let mut units = HtmlUnits::default();
         assert_eq!(units.count(&[0xFF]), 0);
