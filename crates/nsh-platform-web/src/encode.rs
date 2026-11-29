@@ -1398,6 +1398,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     .num(options.ingress.max_message_bytes as f64)
                     .num(options.ingress.burst)
                     .num(options.ingress.per_second)
+                    .bool(options.shared_credentials)
                     .end();
             }
             NativeProps::WebView(w) => {

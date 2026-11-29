@@ -482,8 +482,11 @@ fn page() -> Environment {
         reads_active_descendants: true,
         // `nsh.js` `renderCanvas`: a 2D canvas of the page's own.
         canvas_render: true,
-        // `nsh.js` `op_guest`: NSH's relay and an opaque sandboxed frame.
-        sandboxed_guests: true,
+        // `nsh.js` `op_guest`: NSH's relay and an opaque sandboxed
+        // `credentialless` frame, once the page reports the browser has
+        // them (`sandboxedGuests`). The page's activation is the app's too,
+        // and its guests share the page's one credential store.
+        sandboxed_guests: nsh_core::guest::GuestCapabilities::default(),
         ..Environment::default()
     })
 }
@@ -494,7 +497,9 @@ fn page() -> Environment {
 /// bottom, left]`), `keyboard` (the height the on-screen keyboard
 /// covers), `appleKeyboard` (the browser runs on an Apple platform: its
 /// shortcuts are Apple's), `host` (the page answers `nsh/host` calls:
-/// `createPlayer`'s `host`) and `screenColor` (the browser has an
+/// `createPlayer`'s `host`), `sandboxedGuests` (the browser has
+/// `credentialless` frames: sandboxed guests show) and `screenColor` (the
+/// browser has an
 /// `EyeDropper`) and `shaders` (`false` once a shader view found no
 /// WebGL 2); missing keys keep their value. Called before the app starts
 /// and on every change; the idiom and `host` are the ones at start, as on every
@@ -605,6 +610,13 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     env.notifications = flag("notifications").unwrap_or(env.notifications);
     env.audio = flag("audio").unwrap_or(env.audio);
     env.shaders = flag("shaders").unwrap_or(env.shaders);
+    if let Some(isolated) = flag("sandboxedGuests") {
+        env.sandboxed_guests = if isolated {
+            nsh_core::guest::GuestCapabilities::isolated()
+        } else {
+            nsh_core::guest::GuestCapabilities::default()
+        };
+    }
     PAGE.with(|p| p.set(Some(env)));
     send(|app| {
         let e = &mut app.environment;
@@ -623,6 +635,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.notifications = env.notifications;
         e.audio = env.audio;
         e.shaders = env.shaders;
+        e.sandboxed_guests = env.sandboxed_guests;
         app.control.set_environment(app.environment);
         // The DOM draws emoji as wide as the pixel ratio makes them.
         if rescaled && app.text.emoji_measured() {
@@ -1119,12 +1132,24 @@ fn request_frames() {
 
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
+    // Guest loads the load bucket held back, now due.
+    for (id, payload) in guest::due_loads() {
+        APP.with(|a| {
+            if let Some(app) = a.borrow_mut().as_mut() {
+                app.control.dispatch_event(id, EventKind::Message, payload);
+            }
+        });
+    }
     let deadline = APP.with(|a| {
         let mut app = a.borrow_mut();
         app.as_mut().map(|app| app.engine.pump())
     });
     flush();
-    match deadline.flatten() {
+    let deadline = match (deadline.flatten(), guest::next_load()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    match deadline {
         Some(at) => {
             at.saturating_duration_since(nsh_core::time::Instant::now())
                 .as_secs_f64()
@@ -1219,15 +1244,22 @@ pub unsafe extern "C" fn nsh_event(
     send(|app| app.control.dispatch_event(id, kind, payload))
 }
 
-/// A message the guest relay of view `id` forwarded from its document
-/// `generation`: `flags` ([`guest::FOCUSED`], [`guest::ACTIVATED`],
-/// [`guest::WINDOW`]) and its JSON text at `ptr..ptr + len`. The guest's
-/// ingress gate runs on `len` before the text is copied; nothing is queued
-/// for the engine unless it was admitted.
+/// A message the guest relay of view `id` forwarded from the port of its
+/// document `generation`: `flags` ([`guest::FOCUSED`]) and its JSON text,
+/// UTF-8, at `ptr..ptr + len`. The guest's ingress gate runs on `len`
+/// before the bytes are read; nothing is queued for the engine unless it
+/// was admitted, and text that is not valid UTF-8 is dropped (never
+/// repaired: a repair could grow it past the cap the gate checked).
 ///
 /// # Safety
 ///
-/// `ptr..ptr + len` is memory from [`nsh_alloc`].
+/// Unless `len` is 0 (then `ptr` is not read), `ptr..ptr + len` must be one
+/// live allocation from [`nsh_alloc`], with all `len` bytes initialized
+/// (`nsh_alloc` hands out uninitialized memory: the caller writes them
+/// first, as `nsh.js` `withStrings` does), that stays allocated and that
+/// nothing writes while this call runs (the module is single-threaded:
+/// the caller frees it only after the call returns). The bytes need not
+/// be UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_guest_message(
     id: u32,
@@ -1237,8 +1269,15 @@ pub unsafe extern "C" fn nsh_guest_message(
     len: usize,
 ) -> f64 {
     let payload = guest::message(id, generation, flags, len, || {
-        // SAFETY: guaranteed by the caller.
-        unsafe { string(ptr, len) }
+        // SAFETY: the caller guarantees (# Safety above) that, for a
+        // non-zero `len`, `ptr..ptr + len` is one live `nsh_alloc`
+        // allocation of `len` initialized bytes that nothing mutates or
+        // frees during this call; `bytes` reads nothing for `len == 0`. The
+        // slice lives only inside this closure, which runs within the call,
+        // and is copied out before it returns.
+        std::str::from_utf8(unsafe { bytes(ptr, len) })
+            .ok()
+            .map(str::to_owned)
     });
     match payload {
         Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
@@ -1246,8 +1285,21 @@ pub unsafe extern "C" fn nsh_guest_message(
     }
 }
 
+/// `nsh.js` refused view `id`'s guest before loading it (the browser has
+/// no `credentialless` frames, or its credentials would be shared against
+/// its options, `GuestOptions::shared_credentials`): it reports
+/// `Unsupported`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_guest_unsupported(id: u32) -> f64 {
+    match guest::unsupported(id) {
+        Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
+        None => pump(),
+    }
+}
+
 /// The guest relay of view `id` gave a newly loaded document its port and
-/// numbered it `generation`.
+/// numbered it `generation`: its `Load` goes to the app now or, past the
+/// load bucket, from a later pump.
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_guest_load(id: u32, generation: f64) -> f64 {
     match guest::load(id, generation) {

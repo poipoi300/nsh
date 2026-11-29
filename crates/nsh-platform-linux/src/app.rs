@@ -499,7 +499,15 @@ fn initial_environment() -> Environment {
         // WebKitGTK, in builds with it.
         web_views: cfg!(feature = "webview"),
         // NSH's guest host on WebKitGTK (`native::guest`), in builds with it.
-        sandboxed_guests: cfg!(feature = "webview"),
+        // `native::guest`: WebKitGTK attests the guest's own activation (NSH's
+        // script in its document) and gives each guest an ephemeral session.
+        sandboxed_guests: if cfg!(feature = "webview") {
+            nsh_core::guest::GuestCapabilities::isolated()
+                .with_activation(true)
+                .with_separate_credentials(true)
+        } else {
+            nsh_core::guest::GuestCapabilities::default()
+        },
         webview_requests: cfg!(feature = "webview"),
         // wgpu, in builds with it, until it finds no GPU.
         shaders: nsh_engine::shader::LINKED,

@@ -16731,6 +16731,70 @@ mod components {
         );
     }
 
+    /// Shows what a sandboxed guest here can promise.
+    #[component]
+    fn GuestCapabilitiesCheck() -> impl IntoElement {
+        let shown = signal(String::from("asking"));
+        spawn(async move {
+            let c = sandboxed_guest_capabilities().await;
+            shown.set(format!(
+                "guests {} activation {} separate {}",
+                c.available, c.activation, c.separate_credentials
+            ));
+        });
+        text(move || shown.get())
+    }
+
+    fn guest_capabilities_with(
+        capabilities: crate::guest::GuestCapabilities,
+        web_views: bool,
+        declared: Option<serde_json::Value>,
+    ) -> String {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            web_views,
+            sandboxed_guests: capabilities,
+            ..Default::default()
+        });
+        if let Some(declared) = declared {
+            c.set_access(std::sync::Arc::new(crate::access::Access {
+                declared: crate::access::Capabilities::from_json(&declared).unwrap(),
+                granted: None,
+            }));
+        }
+        c.mount_root(&crate::element::Root::new::<GuestCapabilitiesCheck>(|| ()));
+        let shown = run_until(&mut c, |s| s.iter().any(|t| t.starts_with("guests")));
+        shown.last().unwrap().clone()
+    }
+
+    #[test]
+    fn guest_capabilities_are_the_platforms_only_where_guests_show() {
+        use crate::guest::GuestCapabilities;
+        let linux = GuestCapabilities::isolated()
+            .with_activation(true)
+            .with_separate_credentials(true);
+        let web = GuestCapabilities::isolated();
+        assert_eq!(
+            guest_capabilities_with(linux, true, None),
+            "guests true activation true separate true"
+        );
+        assert_eq!(
+            guest_capabilities_with(web, true, None),
+            "guests true activation false separate false"
+        );
+        let none = "guests false activation false separate false";
+        // No web views, or no `webview` grant: nothing is promised.
+        assert_eq!(guest_capabilities_with(linux, false, None), none);
+        assert_eq!(
+            guest_capabilities_with(linux, true, Some(serde_json::json!({}))),
+            none
+        );
+        assert_eq!(
+            guest_capabilities_with(GuestCapabilities::default(), true, None),
+            none
+        );
+    }
+
     /// A web view that says when the platform shows none.
     #[component]
     fn UnavailableWeb() -> impl IntoElement {
@@ -43180,7 +43244,7 @@ mod sandboxed_guests {
                                     .post(m.generation, format!(r#"{{"re":{}}}"#, m.data));
                                 replied.set(format!("reply {reply:?}"));
                                 format!(
-                                    "message {} {} {:?} focused={} activated={}",
+                                    "message {} {} {:?} focused={} activated={:?}",
                                     m.generation.get(),
                                     m.data,
                                     m.channel,
@@ -43222,6 +43286,11 @@ mod sandboxed_guests {
     ) -> Core<FakeEngine> {
         URL.with(|u| *u.borrow_mut() = url.into());
         let mut c = core();
+        let sandboxed_guests = if sandboxed_guests {
+            crate::guest::GuestCapabilities::isolated()
+        } else {
+            crate::guest::GuestCapabilities::default()
+        };
         c.set_environment(crate::element::Environment {
             sandboxed_guests,
             ..Default::default()
@@ -43323,7 +43392,11 @@ mod sandboxed_guests {
         let t = Duration::ZERO;
         // The platform sees the first document start and load.
         let first = channel.navigate().unwrap();
-        c.component_event(id, EventKind::Message, &crate::guest::wire::load(first));
+        let load = |g| match channel.admit_load(t, g) {
+            crate::guest::GuestLoad::Emit(payload) => Some(payload),
+            _ => None,
+        };
+        c.component_event(id, EventKind::Message, &load(first).unwrap());
         assert!(settle(&mut c).contains(&"load 1".to_string()));
         let payload = channel
             .admit_message(
@@ -43331,14 +43404,15 @@ mod sandboxed_guests {
                 first,
                 r#"{"a":1}"#.into(),
                 true,
-                true,
+                Some(true),
                 GuestChannelKind::Port,
             )
             .unwrap();
         c.component_event(id, EventKind::Message, &payload);
         assert!(
-            settle(&mut c)
-                .contains(&r#"message 1 {"a":1} Port focused=true activated=true"#.to_string())
+            settle(&mut c).contains(
+                &r#"message 1 {"a":1} Port focused=true activated=Some(true)"#.to_string()
+            )
         );
         // Admitted, then the frame navigates before the app handles it.
         let late = channel
@@ -43347,7 +43421,7 @@ mod sandboxed_guests {
                 first,
                 r#"{"late":1}"#.into(),
                 false,
-                false,
+                None,
                 GuestChannelKind::Window,
             )
             .unwrap();
@@ -43357,13 +43431,12 @@ mod sandboxed_guests {
         assert!(!shown.iter().any(|s| s.contains("late")), "{shown:?}");
         // After the navigation the old document is refused at the boundary.
         assert_eq!(
-            channel.admit_message(t, first, "{}".into(), false, false, GuestChannelKind::Port),
+            channel.admit_message(t, first, "{}".into(), false, None, GuestChannelKind::Port),
             Err(crate::guest::GuestRejection::Stale)
         );
-        // A load event of an old document is not reported either.
-        c.component_event(id, EventKind::Message, &crate::guest::wire::load(first));
-        assert!(!settle(&mut c).contains(&"load 1".to_string()));
-        c.component_event(id, EventKind::Message, &crate::guest::wire::load(second));
+        // A load of an old document is not reported either.
+        assert!(load(first).is_none());
+        c.component_event(id, EventKind::Message, &load(second).unwrap());
         assert!(settle(&mut c).contains(&"load 2".to_string()));
         let counts = channel.counts();
         assert_eq!(
@@ -43417,7 +43490,7 @@ mod sandboxed_guests {
                 g,
                 data.into(),
                 true,
-                false,
+                Some(false),
                 GuestChannelKind::Port,
             )
             .unwrap()

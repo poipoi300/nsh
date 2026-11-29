@@ -1091,6 +1091,17 @@ pub fn sandboxed_guest_available() -> Answer<bool> {
     answer
 }
 
+/// What a sandboxed guest here can promise
+/// ([`crate::guest::GuestCapabilities`]): whether it shows (as
+/// [`sandboxed_guest_available`]), whether the engine attests the user's
+/// activation of the guest and whether each guest has credentials of its
+/// own. All `false` where guests do not show. To await in a task.
+pub fn sandboxed_guest_capabilities() -> Answer<crate::guest::GuestCapabilities> {
+    let (answer, slot) = Answer::new();
+    act(Action::SandboxedGuestCapabilities(slot));
+    answer
+}
+
 /// A handle for a sandboxed guest: put it on the guest with
 /// [`SandboxedGuest::guest_ref`](super::SandboxedGuest::guest_ref), then
 /// reply to its documents with [`crate::guest::GuestRef::post`].

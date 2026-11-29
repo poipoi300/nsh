@@ -985,12 +985,18 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
 - **Sandboxed guests** (`sandboxed_guest`, `nsh_core::guest`) are a web view's `<iframe>` driven by NSH's relay
   (`nshGuestRelay` in `web/nsh.js`, a checked copy of `nsh-core/src/guest_relay.js`; `op_guest`): sandbox
   `allow-scripts allow-forms` at most (never `allow-same-origin`, popups, top navigation, modals or downloads), no
-  referrer, credentialless where the browser has it. The relay accepts messages only from that frame's window (origin
-  `null`) or from the `MessagePort` it gives each guest document at its load (`"nsh-guest-port"`), numbers documents as
-  they load, measures focus (`document.activeElement` is the frame) and transient activation, caps size and rate, and
-  hands each message's bytes to `nsh_guest_message`, where the core's ingress gate runs on its length before it is
-  copied or queued (`src/guest.rs`). Replies (`GuestPost`) go only to the port of the document they name.
-  `guest-browser.test.mjs` checks this in headless Chromium.
+  referrer, always `credentialless`: without it (`guestsIsolated()`, the environment's `sandboxedGuests`) the core
+  shows no guest and `op_guest` refuses one (`nsh_guest_unsupported`). Chromium keeps one credentialless store per
+  page, so a guest that keeps its credentials to itself (not `GuestOptions::shared_credentials`) is the page's only
+  one, ever (`claimGuestCredentials`, page-wide across players). The relay takes messages only from the `MessagePort`
+  it gives each guest document at its load (`"nsh-guest-port"`): window messages name no document (a document that
+  never finishes loading would speak for the one before), so the web takes none. It numbers documents as they load,
+  measures focus (`document.activeElement` is the frame) but no activation (the page's is the app's too), takes a
+  token before it serializes or measures a message, caps its size, and hands its bytes to `nsh_guest_message`, where
+  the core's ingress gate runs on its length before it is read (invalid UTF-8 is dropped) or queued
+  (`src/guest.rs`). Loads go through the channel's load bucket; a held-back one is handed on from `pump`. Replies
+  (`GuestPost`) go only to the port of the document they name. `guest-browser.test.mjs` checks this in headless
+  Chromium over the DevTools protocol (real clicks and keys, cookies per request).
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches

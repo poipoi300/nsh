@@ -23,8 +23,14 @@ fn feed(
     generation: GuestGeneration,
     data: String,
 ) -> Result<(), GuestRejection> {
-    let payload =
-        channel.admit_message(now, generation, data, true, true, GuestChannelKind::Port)?;
+    let payload = channel.admit_message(
+        now,
+        generation,
+        data,
+        true,
+        Some(true),
+        GuestChannelKind::Port,
+    )?;
     queue.push(payload);
     Ok(())
 }
@@ -251,9 +257,16 @@ fn the_sandbox_never_grants_same_origin_popups_or_top_navigation() {
 fn activation_never_comes_without_focus() {
     let (channel, g) = loaded(GuestIngressPolicy::default());
     let payload = channel
-        .admit_message(ms(0), g, "{}".into(), false, true, GuestChannelKind::Window)
+        .admit_message(
+            ms(0),
+            g,
+            "{}".into(),
+            false,
+            Some(true),
+            GuestChannelKind::Window,
+        )
         .unwrap();
-    assert!(!wire::bool_field(&payload, "activated"));
+    assert_eq!(wire::activation_field(&payload), Some(false));
     assert_eq!(wire::str_field(&payload, "channel"), Some("window"));
     assert_eq!(wire::generation_field(&payload), Some(g));
 }
@@ -280,5 +293,118 @@ fn the_web_runtime_carries_the_relay_unchanged() {
         &runtime[start..stop],
         RELAY_SCRIPT,
         "nsh.js's relay differs from guest_relay.js: copy it again"
+    );
+}
+
+fn paced(burst: u32, per_second: u32) -> GuestIngressPolicy {
+    GuestIngressPolicy {
+        burst,
+        per_second,
+        max_pending: 4,
+        ..GuestIngressPolicy::default()
+    }
+}
+
+fn load_of(load: GuestLoad) -> Option<GuestGeneration> {
+    match load {
+        GuestLoad::Emit(payload) => wire::generation_field(&payload),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_message_flood_never_holds_back_a_load() {
+    let channel = GuestChannel::new(paced(2, 1));
+    let g1 = channel.navigate().unwrap();
+    assert_eq!(channel.admit(ms(0), g1, 1), Ok(()));
+    assert_eq!(channel.admit(ms(0), g1, 1), Ok(()));
+    assert_eq!(
+        channel.admit(ms(0), g1, 1),
+        Err(GuestRejection::RateLimited)
+    );
+    // Loads have a bucket of their own: the next document is reported.
+    let g2 = channel.navigate().unwrap();
+    assert_eq!(load_of(channel.admit_load(ms(0), g2)), Some(g2));
+}
+
+#[test]
+fn loads_are_paced_and_coalesced_and_the_latest_document_is_always_reported() {
+    let channel = GuestChannel::new(paced(2, 1));
+    let g1 = channel.navigate().unwrap();
+    assert_eq!(load_of(channel.admit_load(ms(0), g1)), Some(g1));
+    // While that Load waits for the app, newer documents fold into it: the
+    // app hears of the current one when it handles it.
+    let _g2 = channel.navigate().unwrap();
+    let g3 = channel.navigate().unwrap();
+    assert_eq!(channel.admit_load(ms(0), g3), GuestLoad::Nothing);
+    assert_eq!(channel.deliver_load(), Some(g3));
+    let g4 = channel.navigate().unwrap();
+    assert_eq!(load_of(channel.admit_load(ms(0), g4)), Some(g4));
+    assert_eq!(channel.deliver_load(), Some(g4));
+    // The bucket is empty: the Load is owed, not dropped.
+    let g5 = channel.navigate().unwrap();
+    assert_eq!(channel.admit_load(ms(0), g5), GuestLoad::Later(ms(1000)));
+    assert_eq!(channel.flush_load(ms(400)), GuestLoad::Later(ms(600)));
+    let g6 = channel.navigate().unwrap();
+    assert_eq!(channel.admit_load(ms(500), g6), GuestLoad::Later(ms(500)));
+    assert_eq!(load_of(channel.flush_load(ms(1000))), Some(g6));
+    assert_eq!(channel.deliver_load(), Some(g6));
+    // Nothing more is owed.
+    assert_eq!(channel.flush_load(ms(9000)), GuestLoad::Nothing);
+    assert_eq!(channel.counts().loads, 3);
+    // A stale document's load is not reported.
+    assert_eq!(channel.admit_load(ms(9000), g5), GuestLoad::Nothing);
+}
+
+#[test]
+fn a_closed_guest_owes_no_load() {
+    let channel = GuestChannel::new(paced(1, 1));
+    let g1 = channel.navigate().unwrap();
+    assert!(matches!(channel.admit_load(ms(0), g1), GuestLoad::Emit(_)));
+    channel.deliver_load();
+    let g2 = channel.navigate().unwrap();
+    assert!(matches!(channel.admit_load(ms(0), g2), GuestLoad::Later(_)));
+    channel.close();
+    assert_eq!(channel.flush_load(ms(5000)), GuestLoad::Nothing);
+    assert_eq!(channel.deliver_load(), None);
+}
+
+#[test]
+fn an_admitted_message_found_unusable_releases_its_place() {
+    let channel = GuestChannel::new(GuestIngressPolicy {
+        max_pending: 1,
+        ..GuestIngressPolicy::default()
+    });
+    let g = channel.navigate().unwrap();
+    assert_eq!(channel.admit(ms(0), g, 4), Ok(()));
+    assert_eq!(channel.admit(ms(0), g, 4), Err(GuestRejection::QueueFull));
+    channel.cancel();
+    assert_eq!(channel.pending(), 0);
+    assert_eq!(channel.admit(ms(0), g, 4), Ok(()));
+    let counts = channel.counts();
+    assert_eq!((counts.admitted, counts.dropped), (2, 1));
+}
+
+#[test]
+fn activation_a_platform_cannot_measure_is_reported_as_unknown() {
+    let (channel, g) = loaded(GuestIngressPolicy::default());
+    let payload = channel
+        .admit_message(ms(0), g, "{}".into(), true, None, GuestChannelKind::Port)
+        .unwrap();
+    assert_eq!(wire::activation_field(&payload), None);
+    let payload = channel
+        .admit_message(
+            ms(0),
+            g,
+            "{}".into(),
+            false,
+            Some(true),
+            GuestChannelKind::Port,
+        )
+        .unwrap();
+    assert_eq!(
+        wire::activation_field(&payload),
+        Some(false),
+        "never without focus"
     );
 }

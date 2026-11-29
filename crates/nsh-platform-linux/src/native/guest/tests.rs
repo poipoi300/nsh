@@ -68,28 +68,32 @@ fn messages_are_read_field_by_field() {
         read("({t: 'doc', id: 'ID'})"),
         Ok(Envelope::Document(ID.into()))
     );
-    assert_eq!(
-        read("({t: 'loaded', id: 'ID'})"),
-        Ok(Envelope::Loaded(ID.into()))
-    );
-    assert_eq!(
-        read("({t: 'msg', id: 'ID', d: '{\"a\":1}', f: true, a: true, c: 'port'})"),
+    assert_eq!(read("({t: 'blank'})"), Ok(Envelope::Blank));
+    match read("({t: 'msg', id: 'ID', d: '{\"a\":1}', f: true, a: true, c: 'port'})") {
         Ok(Envelope::Port {
-            id: ID.into(),
-            data: "{\"a\":1}".into(),
+            id,
+            text,
             focused: true,
             activated: true,
-        })
-    );
-    assert_eq!(
-        read("({t: 'msg', g: 2, d: 'x', f: false, a: true, c: 'window'})"),
+        }) => {
+            assert_eq!(id, ID);
+            assert_eq!(text.units, 7);
+            assert_eq!(text.read().as_deref(), Some("{\"a\":1}"));
+        }
+        other => panic!("{other:?}"),
+    }
+    match read("({t: 'msg', g: 2, d: 'x', f: false, a: true, c: 'window'})") {
         Ok(Envelope::Window {
-            generation: GuestGeneration::from_raw(2),
-            data: "x".into(),
+            generation,
+            text,
             focused: false,
             activated: true,
-        })
-    );
+        }) => {
+            assert_eq!(generation, GuestGeneration::from_raw(2));
+            assert_eq!(text.read().as_deref(), Some("x"));
+        }
+        other => panic!("{other:?}"),
+    }
     // Truthy non-booleans are not flags.
     assert!(matches!(
         read("({t: 'msg', g: 1, d: 'x', f: 1, a: 'yes', c: 'window'})"),
@@ -128,7 +132,25 @@ fn oversized_text_is_refused_from_its_length_before_it_is_copied() {
         read("({t: 'msg', g: 1, d: 'x'.repeat(17), c: 'window'})"),
         Err(Malformed::TooLarge)
     );
-    // Within the UTF-16 length but over in UTF-8 bytes: the core's gate
-    // refuses it (it counts bytes).
-    assert!(read("({t: 'msg', g: 1, d: '\u{e9}'.repeat(16), c: 'window'})").is_ok());
+    // Within the UTF-16 length but over in UTF-8 bytes: the host checks
+    // the copy's bytes once the gate admitted it.
+    match read("({t: 'msg', g: 1, d: '\u{e9}'.repeat(16), c: 'window'})") {
+        Ok(Envelope::Window { text, .. }) => {
+            assert_eq!(text.units, 16);
+            assert_eq!(text.read().map(|t| t.len()), Some(32));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn text_with_lone_surrogates_is_never_read_as_other_text() {
+    let script = "({t: 'msg', g: 1, d: 'a\\uD800b', c: 'window'})";
+    match read_envelope(&value(script), 16) {
+        Ok(Envelope::Window { text, .. }) => {
+            assert_eq!(text.units, 3);
+            assert_eq!(text.read(), None);
+        }
+        other => panic!("{other:?}"),
+    }
 }

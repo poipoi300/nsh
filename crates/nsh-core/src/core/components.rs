@@ -6280,9 +6280,18 @@ impl<M: TextEngine> Core<M> {
             }
             Action::SandboxedGuestAvailable(answer) => {
                 let env = &self.components.environment;
-                let available =
-                    env.sandboxed_guests && env.web_views && self.access.allows_webviews();
+                let available = env.sandboxed_guests.available
+                    && env.web_views
+                    && self.access.allows_webviews();
                 answer.borrow_mut().deliver(available);
+            }
+            Action::SandboxedGuestCapabilities(answer) => {
+                let env = &self.components.environment;
+                let mut capabilities = env.sandboxed_guests;
+                if !(capabilities.available && env.web_views && self.access.allows_webviews()) {
+                    capabilities = crate::guest::GuestCapabilities::default();
+                }
+                answer.borrow_mut().deliver(capabilities);
             }
             Action::WebViewRequest {
                 node,

@@ -30,6 +30,17 @@ static REQUESTS: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
 static BASE: OnceLock<String> = OnceLock::new();
 /// Counts of the sibling guest's boundary (it floods), read at the end.
 static COUNTS: Mutex<Option<nsh_core::guest::GuestCounts>> = Mutex::new(None);
+/// The refs of the guests whose state is read at the end: the counted
+/// guest (exact counts), the document-flood guest and the listener-less
+/// guest.
+static REFS: Mutex<Vec<RefState>> = Mutex::new(Vec::new());
+
+/// A guest's name, current document and counts.
+type RefState = (
+    &'static str,
+    Option<nsh_core::guest::GuestGeneration>,
+    Option<nsh_core::guest::GuestCounts>,
+);
 
 fn log(line: String) {
     eprintln!("[guest] {line}");
@@ -124,6 +135,41 @@ addEventListener("message", (e) => {
 });
 </script>"#;
 
+/// DOM clobbering of the natives NSH's document script uses (MEDIUM-3); on
+/// request it navigates to `about:blank` (LOW-1).
+const CLOBBER: &str = r#"<!doctype html><meta charset="utf-8"><title>clobber</title>
+<form name="hasFocus"></form><form name="userActivation"></form><img name="webkit">
+<script>
+addEventListener("message", (e) => {
+  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
+  const port = e.ports[0];
+  port.onmessage = (m) => { if (m.data.kind === "blank") location.href = "about:blank"; };
+  port.postMessage({ kind: "clobber-port", hasFocus: typeof document.hasFocus });
+});
+</script>"#;
+
+/// New documents with no network at all (MEDIUM-1).
+const DOCUMENT_FLOOD: &str = r#"<!doctype html><meta charset="utf-8"><title>flood</title>
+<script>
+setTimeout(() => {
+  for (let n = 0; n < 25; n++) {
+    document.open();
+    document.write("<!doctype html><body>document " + n + "</body>");
+    document.close();
+  }
+}, 300);
+</script>"#;
+
+/// Sends ten messages on its port and ten on its window (exact counts).
+const COUNTED: &str = r#"<!doctype html><meta charset="utf-8"><title>counted</title>
+<script>
+addEventListener("message", (e) => {
+  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
+  for (let i = 0; i < 10; i++) e.ports[0].postMessage({ kind: "counted-port", i });
+  for (let i = 0; i < 10; i++) parent.postMessage(JSON.stringify({ kind: "counted-window", i }), "*");
+});
+</script>"#;
+
 /// The loopback fixture server: guests, the nested document, and probes.
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -162,6 +208,10 @@ fn serve() -> String {
                         GUEST_B
                     }
                     "/s" | "/s-form" => SIBLING,
+                    "/clobber" => CLOBBER,
+                    "/document-flood" => DOCUMENT_FLOOD,
+                    "/quiet" => "<!doctype html><title>quiet</title>quiet",
+                    "/counted" => COUNTED,
                     _ => "",
                 };
                 let status = if body.is_empty() {
@@ -183,6 +233,15 @@ fn serve() -> String {
 fn titled(title: &str) -> GuestOptions {
     let mut options = GuestOptions::default();
     options.title = title.into();
+    options
+}
+
+/// `titled`, with a bucket of `burst` messages refilled at `per_second`.
+fn paced(title: &str, burst: u32, per_second: u32, max_pending: usize) -> GuestOptions {
+    let mut options = titled(title);
+    options.ingress.burst = burst;
+    options.ingress.per_second = per_second;
+    options.ingress.max_pending = max_pending;
     options
 }
 
@@ -212,7 +271,7 @@ fn GuestApp() -> impl IntoElement {
                 let kind = value["kind"].as_str().unwrap_or("").to_owned();
                 if kind != "flood" && kind != "sibling-tick" {
                     log(format!(
-                        "A message g={} kind={kind} channel={:?} focused={} activated={} data={}",
+                        "A message g={} kind={kind} channel={:?} focused={} activated={:?} data={}",
                         m.generation.get(),
                         m.channel,
                         m.focused,
@@ -272,7 +331,7 @@ fn GuestApp() -> impl IntoElement {
                 log("S flood".into());
             } else {
                 log(format!(
-                    "S message g={} focused={} activated={} data={}",
+                    "S message g={} focused={} activated={:?} data={}",
                     m.generation.get(),
                     m.focused,
                     m.activated,
@@ -289,6 +348,48 @@ fn GuestApp() -> impl IntoElement {
     };
     spawn(async move {
         log(format!("available {}", sandboxed_guest_available().await));
+    });
+    // The clobbering guest, which navigates to about:blank when asked.
+    let c = guest_ref();
+    let c_events = c.clone();
+    let on_c = move |event: &GuestEvent| match event {
+        GuestEvent::Load { generation } => log(format!("C load {}", generation.get())),
+        GuestEvent::Message(m) => {
+            log(format!(
+                "C message g={} data={}",
+                m.generation.get(),
+                m.data
+            ));
+            if m.data.contains("clobber-port") {
+                log(format!(
+                    "C post blank: {:?}",
+                    c_events.post(m.generation, r#"{"kind":"blank"}"#)
+                ));
+            }
+        }
+        other => log(format!("C other {other:?}")),
+    };
+    // The document flood, the counted guest, and a guest with a ref but no
+    // listener.
+    let d = guest_ref();
+    let on_d = move |event: &GuestEvent| {
+        if let GuestEvent::Load { generation } = event {
+            log(format!("D load {}", generation.get()));
+        }
+    };
+    let f = guest_ref();
+    let on_f = move |event: &GuestEvent| {
+        if let GuestEvent::Message(m) = event {
+            log(format!("F message channel={:?} data={}", m.channel, m.data));
+        }
+    };
+    let e = guest_ref();
+    let (d_end, e_end, f_end) = (d.clone(), e.clone(), f.clone());
+    set_timeout(Duration::from_millis(11_000), move || {
+        let mut refs = REFS.lock().unwrap();
+        for (name, guest) in [("D", &d_end), ("E", &e_end), ("F", &f_end)] {
+            refs.push((name, guest.current(), guest.counts()));
+        }
     });
     view()
         .w_full()
@@ -307,7 +408,40 @@ fn GuestApp() -> impl IntoElement {
                 .guest_ref(&s)
                 .on_event(on_s)
                 .w_full()
-                .h(px(200.0)),
+                .h(px(160.0)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .h(px(60.0))
+                .child(
+                    sandboxed_guest(format!("{base}/clobber"), titled("Clobber"))
+                        .guest_ref(&c)
+                        .on_event(on_c)
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/document-flood"), paced("Flood", 2, 1, 2))
+                        .guest_ref(&d)
+                        .on_event(on_d)
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/quiet"), titled("No listener"))
+                        .guest_ref(&e)
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/counted"), paced("Counted", 3, 0, 16))
+                        .guest_ref(&f)
+                        .on_event(on_f)
+                        .w(px(220.0))
+                        .h_full(),
+                ),
         )
 }
 
@@ -396,7 +530,7 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
         ),
         (
             "report came on the port, synthetic click not activation",
-            report.contains("channel=Port") && report.contains("activated=false"),
+            report.contains("channel=Port") && report.contains("activated=Some(false)"),
             String::new(),
         ),
         (
@@ -432,9 +566,10 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
             String::new(),
         ),
         (
-            "a reply while the next document loads goes only to the old one",
-            find("A late reply to g=1").is_some(),
-            find("A late reply").unwrap_or_default(),
+            "a reply while the next document loads is sent, to the old one only",
+            find("A late reply to g=1").is_some_and(|l| l.contains(": Ok(())"))
+                && find("kind=got-late").is_some_and(|l| l.contains("g=1 ")),
+            format!("{:?} / {:?}", find("A late reply"), find("kind=got-late")),
         ),
         (
             "a reply to the replaced document is refused once the next one started",
@@ -469,13 +604,65 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
             String::new(),
         ),
     ];
+    let refs = REFS.lock().unwrap().clone();
+    let state = |name: &str| refs.iter().find(|(n, _, _)| *n == name).cloned();
+    let d_loads: Vec<_> = log
+        .iter()
+        .filter(|l| l.starts_with("D load"))
+        .cloned()
+        .collect();
+    let d_state = state("D");
+    checks.extend([
+        (
+            "clobbered natives do not break the document port",
+            find("C message g=1").is_some_and(|l| l.contains("clobber-port")),
+            find("C message").unwrap_or_default(),
+        ),
+        (
+            "a navigation to about:blank is a new document",
+            find("C load 2").is_some(),
+            log.iter()
+                .filter(|l| l.starts_with("C "))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | "),
+        ),
+        (
+            "a document.open flood is paced, and its latest document reported",
+            !d_loads.is_empty()
+                && d_loads.len() <= 4
+                && d_state.as_ref().and_then(|(_, g, _)| *g).is_some_and(|g| {
+                    d_loads.last() == Some(&format!("D load {}", g.get())) && g.get() > 20
+                }),
+            format!("{d_loads:?}, current {d_state:?}"),
+        ),
+        (
+            "a guest with a ref and no listener still tracks its document",
+            state("E").and_then(|(_, g, _)| g).map(|g| g.get()) == Some(1),
+            format!("{:?}", state("E")),
+        ),
+        (
+            "the boundary's counts are exact (3 of 6 admitted, the rest rejected)",
+            state("F").and_then(|(_, _, c)| c).is_some_and(|c| {
+                (
+                    c.admitted,
+                    c.rejected,
+                    c.delivered,
+                    c.dropped,
+                    c.posted,
+                    c.loads,
+                ) == (3, 3, 3, 0, 0, 1)
+            }) && log.iter().filter(|l| l.starts_with("F message")).count() == 3,
+            format!("{:?}", state("F")),
+        ),
+    ]);
     if std::env::var_os("NSH_GUEST_CLICK").is_some() {
         let clicked = find("kind=clicked");
         checks.push((
             "a real click in guest A is focused activation",
             clicked
                 .as_ref()
-                .is_some_and(|l| l.contains("focused=true activated=true")),
+                .is_some_and(|l| l.contains("focused=true activated=Some(true)")),
             clicked.unwrap_or_default(),
         ));
         let ticks: Vec<_> = log
@@ -486,7 +673,7 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
             .collect();
         checks.push((
             "the click gave the sibling guest no activation",
-            !ticks.is_empty() && ticks.iter().all(|l| l.contains("activated=false")),
+            !ticks.is_empty() && ticks.iter().all(|l| l.contains("activated=Some(false)")),
             ticks.first().cloned().unwrap_or_default(),
         ));
     }

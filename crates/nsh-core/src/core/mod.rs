@@ -3570,7 +3570,7 @@ impl<M: TextEngine> Core<M> {
             return prop;
         };
         let env = &self.components.environment;
-        let reason = if !env.sandboxed_guests || !env.web_views {
+        let reason = if !env.sandboxed_guests.available || !env.web_views {
             crate::guest::GuestTermination::Unsupported
         } else if !crate::guest::is_guest_url(&config.url)
             || !self.access.allows_webview(&config.url)

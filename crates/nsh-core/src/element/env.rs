@@ -96,9 +96,9 @@ pub struct Environment {
     /// The platform shows web views
     /// ([`crate::platform::Environment::web_views`]).
     pub web_views: bool,
-    /// The platform isolates sandboxed guests
+    /// What the platform's sandboxed guests can promise
     /// ([`crate::platform::Environment::sandboxed_guests`]).
-    pub sandboxed_guests: bool,
+    pub sandboxed_guests: crate::guest::GuestCapabilities,
     /// The platform carries out web view requests
     /// ([`crate::platform::Environment::webview_requests`]).
     pub webview_requests: bool,
@@ -152,7 +152,7 @@ impl Default for Environment {
             web_input: false,
             web_evaluate: false,
             web_views: true,
-            sandboxed_guests: false,
+            sandboxed_guests: crate::guest::GuestCapabilities::default(),
             webview_requests: false,
             shaders: true,
         }

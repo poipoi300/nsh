@@ -1579,16 +1579,15 @@ fn guest_event(
                 generation,
                 data: wire::str_field(payload, "data")?.to_owned(),
                 focused: wire::bool_field(payload, "focused"),
-                activated: wire::bool_field(payload, "focused")
-                    && wire::bool_field(payload, "activated"),
+                activated: wire::activation_field(payload),
                 channel: GuestChannelKind::parse(wire::str_field(payload, "channel")?)?,
             }))
         }
         "load" => {
-            let generation = wire::generation_field(payload)?;
-            channel
-                .is_current(generation)
-                .then_some(GuestEvent::Load { generation })
+            // At most one waits; it reports the document current now.
+            wire::generation_field(payload)?;
+            let generation = channel.deliver_load()?;
+            Some(GuestEvent::Load { generation })
         }
         "terminated" => {
             let reason = wire::termination(wire::str_field(payload, "reason")?)?;

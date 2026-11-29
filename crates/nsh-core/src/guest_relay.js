@@ -8,33 +8,56 @@
  * { post(generation, json), document(generation, id), stop() }.
  *
  * config: { url, title, sandbox, allow, maxBytes, burst, perSecond,
- *           hostDocuments }
+ *           hostDocuments, credentialless }
  * host.send(message) gets plain objects:
  *   { t: "load", g }                          a guest document loaded
  *   { t: "msg", g, d, f, a, c }               a message: generation, JSON
- *                                             text, focused, activated,
+ *                                             text, focused, activated
+ *                                             (null: not measured),
  *                                             "port" | "window"
+ * It throws, before loading anything, when config.credentialless asks
+ * for a `credentialless` frame the engine does not have.
  *
  * Documents and their ports:
- * - Without hostDocuments (the web) the relay numbers guest documents as
- *   they load and gives each one a MessagePort of its own: it posts
- *   "nsh-guest-port" with the port to the guest's window.
- * - With hostDocuments (WebKitGTK) a script of NSH's in the guest
- *   document's own isolated world owns the guest's port and talks to the
- *   host directly; it hands the relay a reply port tagged with a random
- *   document id, and the host binds that id to a generation
- *   (document(generation, id)). Replies go only to the bound port.
+ * - Without hostDocuments (the web) the relay runs in the app's page. It
+ *   numbers guest documents as they load and gives each one a MessagePort
+ *   of its own: it posts "nsh-guest-port" with the port to the guest's
+ *   window. Only port messages are taken: a window message names no
+ *   document (every document of the frame shares its window), so a
+ *   document that never finishes loading could speak for the one before.
+ *   No activation is reported: the page's activation is the app's too.
+ * - With hostDocuments (WebKitGTK) the relay runs in NSH's own outer
+ *   document. A script of NSH's in the guest document's own isolated
+ *   world owns the guest's port and talks to the host directly; it hands
+ *   the relay a reply port tagged with a random document id, and the host
+ *   binds that id to a generation (document(generation, id); a null id
+ *   for a document that gets no port). Replies go only to the bound port.
+ *   Window messages are taken with the generation the host last bound:
+ *   the host numbers a document before any script of the page runs.
  * Either way a port belongs to one document: a reply never reaches the
  * document that replaced it.
  */
 function nshGuestRelay(frame, config, host) {
   "use strict";
+  // The natives used later, taken before anything else runs.
   const encoder = new TextEncoder();
+  const encode = TextEncoder.prototype.encode;
+  const stringify = JSON.stringify;
+  const parse = JSON.parse;
+  const hasFocus = Document.prototype.hasFocus;
+  const activeElement = Object.getOwnPropertyDescriptor(Document.prototype, "activeElement").get;
+  const userActivation = Object.getOwnPropertyDescriptor(Navigator.prototype, "userActivation")?.get;
+  const isActive = typeof UserActivation === "function"
+    ? Object.getOwnPropertyDescriptor(UserActivation.prototype, "isActive")?.get
+    : undefined;
+  const now = performance.now.bind(performance);
+  // Lone surrogates: text no engine carries intact.
+  const malformed = /\p{Cs}/u;
   let generation = 0;
   let port = null;
   let stopped = false;
   let credit = config.burst;
-  let last = performance.now();
+  let last = now();
   // hostDocuments: reply ports offered by guest documents, by id, until the
   // host names the current one (a few at most).
   const offered = new Map();
@@ -46,41 +69,56 @@ function nshGuestRelay(frame, config, host) {
   frame.removeAttribute("srcdoc");
   frame.title = config.title || "";
   frame.referrerPolicy = "no-referrer";
-  // Credentialless where the engine has it (no cookies of the guest's site).
-  try { frame.credentialless = true; } catch { /* not supported */ }
-
-  // The guest's frame has the focus, and the engine's transient activation
-  // is set: what a real click or key in it gives (it propagates to this
-  // document). Clicks elsewhere move the focus away; synthetic events never
-  // activate.
-  function measure() {
-    const focused = document.hasFocus() && document.activeElement === frame;
-    const activated = focused && navigator.userActivation?.isActive === true;
-    return [focused, activated];
+  if (config.credentialless) {
+    // Reflected only where the engine has it: no cookies or storage of the
+    // app's in the guest.
+    frame.setAttribute("credentialless", "");
+    if (frame.credentialless !== true) throw new Error("no credentialless frames");
   }
 
-  // Caps checked before anything crosses to the host (which checks them
-  // again before queueing or parsing).
-  function admit(text) {
-    if (typeof text !== "string" || text.length > config.maxBytes) return false;
-    if (encoder.encode(text).length > config.maxBytes) return false;
-    const now = performance.now();
-    credit = Math.min(config.burst, credit + (Math.max(0, now - last) * config.perSecond) / 1000);
-    last = now;
+  // The guest's frame has the focus. Where the outer document is NSH's
+  // alone (hostDocuments), its transient activation comes only from the
+  // guest (a real click or key in it propagates up); in the app's page the
+  // app's own clicks set it too, so none is reported there.
+  function measure() {
+    const focused = hasFocus.call(document) && activeElement.call(document) === frame;
+    if (!config.hostDocuments) return [focused, null];
+    const activation = userActivation?.call(navigator);
+    return [focused, focused && activation != null && isActive?.call(activation) === true];
+  }
+
+  // A token, if the guest has one: taken before anything else is done
+  // with a message (the host checks again before queueing or parsing).
+  function take() {
+    const at = now();
+    credit = Math.min(config.burst, credit + (Math.max(0, at - last) * config.perSecond) / 1000);
+    last = at;
     if (credit < 1) return false;
     credit -= 1;
     return true;
   }
 
+  // Within the cap: UTF-16 length bounds the UTF-8 one from below and, at
+  // three bytes a unit, from above; encode only in between.
+  function fits(text) {
+    if (text.length > config.maxBytes) return false;
+    if (text.length * 3 <= config.maxBytes) return true;
+    return encode.call(encoder, text).length <= config.maxBytes;
+  }
+
   function forward(g, data, channel) {
-    if (stopped || !g) return;
-    let text;
-    try {
-      text = typeof data === "string" ? data : JSON.stringify(data);
-    } catch {
-      return;
+    if (stopped || !g || !take()) return;
+    let text = data;
+    if (typeof data === "string") {
+      if (data.length > config.maxBytes) return;
+    } else {
+      try {
+        text = stringify(data);
+      } catch {
+        return;
+      }
     }
-    if (!admit(text)) return;
+    if (typeof text !== "string" || !fits(text) || malformed.test(text)) return;
     const [focused, activated] = measure();
     host.send({ t: "msg", g, d: text, f: focused, a: activated, c: channel });
   }
@@ -130,7 +168,8 @@ function nshGuestRelay(frame, config, host) {
     if (!generation) return;
     forward(generation, data, "window");
   }
-  addEventListener("message", onMessage);
+  // The web takes port messages only (see above).
+  if (config.hostDocuments) addEventListener("message", onMessage);
 
   frame.src = config.url;
 
@@ -139,7 +178,7 @@ function nshGuestRelay(frame, config, host) {
       if (stopped || !port || g !== generation) return false;
       let message;
       try {
-        message = JSON.parse(json);
+        message = parse(json);
       } catch {
         return false;
       }
@@ -153,6 +192,8 @@ function nshGuestRelay(frame, config, host) {
       port?.close();
       port = null;
       generation = g;
+      wanted = null;
+      if (id === null) return;
       const offer = offered.get(id);
       if (offer) {
         offered.delete(id);
@@ -168,7 +209,7 @@ function nshGuestRelay(frame, config, host) {
       port = null;
       for (const stale of offered.values()) stale.close();
       offered.clear();
-      removeEventListener("message", onMessage);
+      if (config.hostDocuments) removeEventListener("message", onMessage);
       frame.removeAttribute("src");
       frame.remove();
     },

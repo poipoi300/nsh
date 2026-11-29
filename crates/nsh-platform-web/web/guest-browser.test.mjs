@@ -1,26 +1,38 @@
 // Sandboxed guests (`nsh_core::guest`) in a real browser: nsh.js's relay
-// (`op_guest`) in headless Chromium, with a fake engine recording what
-// reaches nsh.wasm's guest boundary. Fixtures come from a loopback server
-// of this test (the host page shares their origin, so only the sandbox
-// keeps them apart). `node --test crates/nsh-platform-web/web/guest-browser.test.mjs`
+// (`op_guest`) in headless Chromium driven over the DevTools protocol (real
+// clicks and keys), with a fake engine recording what reaches nsh.wasm's
+// guest boundary. Fixtures come from a loopback server of this test that
+// records each request's cookies (the host page shares their site, so only
+// the sandbox and `credentialless` keep them apart).
+// `node --test crates/nsh-platform-web/web/guest-browser.test.mjs`
 // (`CHROME` names the browser; skipped without one).
 
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 
 const chromium = [process.env.CHROME, "chromium", "chromium-browser", "google-chrome"].filter(Boolean).find((name) => {
   try { execFileSync(name, ["--version"], { stdio: "ignore" }); return true; } catch { return false; }
 });
 
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The guest's half of the protocol: take the first "nsh-guest-port" from the
+// parent, answer through it.
+const TAKE_PORT = `
+let port;
+const onPort = (f) => addEventListener("message", (e) => {
+  if (e.data === "nsh-guest-port" && e.ports[0] && !port && e.source === parent) { port = e.ports[0]; f(port); }
+});`;
+
 const GUEST_A = `<!doctype html><meta charset="utf-8"><title>guest A</title>
 <iframe id="n" src="/nested"></iframe>
-<script>
+<script>${TAKE_PORT}
 const report = {};
 const probe = (name, f) => { try { report[name] = String(f()); } catch (e) { report[name] = "threw:" + e.name; } };
 probe("origin", () => self.origin);
@@ -31,48 +43,80 @@ probe("localStorage", () => localStorage.getItem("k"));
 probe("popup", () => window.open("/popup", "_blank"));
 probe("topNavigation", () => { top.location.href = "/hijack"; return "no-throw"; });
 document.body.click();
-let port;
-addEventListener("message", (e) => {
-  if (e.data === "nsh-guest-port" && e.ports[0] && !port) {
-    port = e.ports[0];
-    port.onmessage = (m) => {
-      if (m.data.kind === "ping") port.postMessage({ kind: "pong" });
-      if (m.data.kind === "navigate") { port.postMessage({ kind: "about-to-navigate" }); location.href = "/b?slow=1"; }
-      if (m.data.kind === "late") port.postMessage({ kind: "got-late" });
-    };
-    port.postMessage({ kind: "report", report });
-    parent.postMessage(JSON.stringify({ kind: "window-hello" }), "*");
-  }
+onPort((port) => {
+  port.onmessage = (m) => {
+    if (m.data.kind === "ping") port.postMessage({ kind: "pong" });
+    if (m.data.kind === "navigate") { port.postMessage({ kind: "about-to-navigate" }); location.href = "/b?slow=1"; }
+    if (m.data.kind === "late") port.postMessage({ kind: "got-late" });
+  };
+  port.postMessage({ kind: "report", report });
+  parent.postMessage(JSON.stringify({ kind: "window-hello" }), "*");
 });
 </script>`;
 const NESTED = `<!doctype html><script>
 top.postMessage(JSON.stringify({ kind: "nested-to-top" }), "*");
 parent.parent.postMessage(JSON.stringify({ kind: "nested-to-top-2" }), "*");
 </script>`;
-const GUEST_B = `<!doctype html><title>guest B</title><script>
+const GUEST_B = `<!doctype html><title>guest B</title><script>${TAKE_PORT}
 const got = [];
-addEventListener("message", (e) => {
-  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
-  const port = e.ports[0];
+onPort((port) => {
   port.onmessage = (m) => got.push(m.data);
   setTimeout(() => port.postMessage({ kind: "report-b", got }), 400);
 });
 </script>`;
-const SIBLING = `<!doctype html><title>sibling</title><script>
-addEventListener("message", (e) => {
-  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
-  const port = e.ports[0];
+const SIBLING = `<!doctype html><title>sibling</title><script>${TAKE_PORT}
+onPort((port) => {
   port.postMessage({ kind: "sibling" });
   for (let i = 0; i < 100; i++) port.postMessage({ kind: "flood", i });
   port.postMessage({ kind: "big", pad: "x".repeat(300 * 1024) });
   setInterval(() => port.postMessage({ kind: "tick" }), 300);
 });
 </script>`;
+// Ticks on its port, so focus and activation are measured over time.
+const TICK = `<!doctype html><title>tick</title><body style="margin:0;height:100vh;background:#cde"><script>${TAKE_PORT}
+onPort((port) => setInterval(() => port.postMessage({ kind: "tick", own: navigator.userActivation.isActive }), 50));
+</script>`;
+// Navigates to a document whose load never finishes (HIGH-2).
+const HANG_NAV = `<!doctype html><title>hang-nav</title><script>${TAKE_PORT}
+onPort((port) => {
+  port.onmessage = (m) => { if (m.data.kind === "navigate") location.href = "/hang-doc"; };
+  port.postMessage({ kind: "ready" });
+});
+</script>`;
+const HANG_DOC = `<!doctype html><title>hang-doc</title><script>${TAKE_PORT}
+onPort((port) => port.postMessage({ kind: "hang-doc-port" }));
+setInterval(() => parent.postMessage(JSON.stringify({ kind: "forged" }), "*"), 50);
+</script><img src="/hang">`;
+const COOKIE = `<!doctype html><title>cookie</title><script>${TAKE_PORT}
+onPort((port) => port.postMessage({ kind: "ready" }));
+</script>`;
+// Objects in a flood (MEDIUM-2): the relay must not serialize what it drops.
+const OBJECT_FLOOD = `<!doctype html><title>objects</title><script>${TAKE_PORT}
+onPort((port) => { for (let i = 0; i < 400; i++) port.postMessage({ kind: "obj", i, pad: "y".repeat(1000) }); });
+</script>`;
 
 function host(nsh) {
-  return `<!doctype html><style>html,body{margin:0}#app{width:640px;height:480px}</style>
-<div id="app"></div><pre id="result"></pre><script type="module">
-import { Player } from ${JSON.stringify("data:text/javascript;base64," + Buffer.from(nsh + "\nexport { Player };").toString("base64"))};
+  const module = "data:text/javascript;base64," + Buffer.from(nsh + "\nexport { Player };\nexport const isolated = typeof guestsIsolated === \"function\" ? guestsIsolated : () => undefined;").toString("base64");
+  return `<!doctype html><style>html,body{margin:0}#app{width:640px;height:600px;position:relative}
+button{position:absolute;top:0;height:50px;width:200px;z-index:1}</style>
+<button id="plain" style="left:0">plain</button><button id="restore" style="left:220px">restore</button>
+<div id="app"></div><script type="module">
+const kase = new URLSearchParams(location.search).get("case");
+if (kase === "nocredentialless") delete HTMLIFrameElement.prototype.credentialless;
+const counted = { stringified: 0, encoded: 0 };
+if (kase === "objects") {
+  const stringify = JSON.stringify;
+  JSON.stringify = function (value, ...rest) {
+    if (value && value.kind === "obj") counted.stringified++;
+    return stringify.call(this, value, ...rest);
+  };
+  const encode = TextEncoder.prototype.encode;
+  TextEncoder.prototype.encode = function (text) {
+    if (typeof text === "string" && text.includes('"kind":"obj"')) counted.encoded++;
+    return encode.call(this, text);
+  };
+}
+const { Player, isolated: guestsIsolated } = await import(${JSON.stringify(module)});
 const calls = [];
 const memory = { buffer: new ArrayBuffer(4 << 20) };
 let next = 8;
@@ -85,109 +129,313 @@ p.wasm = {
   nsh_stop() {},
   nsh_guest_load(id, g) { calls.push({ id, t: "load", g }); return -1; },
   nsh_guest_message(id, g, flags, ptr, len) { calls.push({ id, t: "msg", g, flags, d: text(ptr, len) }); return -1; },
+  nsh_guest_unsupported(id) { calls.push({ id, t: "unsupported" }); return -1; },
 };
 p.call = (f) => f(p.wasm);
-const make = (id, url, top) => {
+const make = (id, url, top, shared = false) => {
   p.op_c([, id, "web"]);
   const el = p.view(id);
   el.style.cssText = "position:absolute;left:0;top:" + top + "px;width:400px;height:180px";
   p.root.append(el);
-  p.op_guest([, id, url, "Guest " + id, "allow-scripts allow-forms", "", 262144, 32, 60]);
+  p.op_guest([, id, url, "Guest " + id, "allow-scripts allow-forms", "", 262144, 32, 60, shared]);
   return el;
 };
-const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (f) => { for (let i = 0; i < 400; i++) { const v = f(); if (v) return v; await pause(25); } return null; };
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 const found = (id, kind) => calls.find((c) => c.id === id && c.t === "msg" && c.d.includes('"kind":"' + kind + '"'));
-const out = { steps: {} };
-try {
-  make(2, "/a", 0);
-  make(3, "/s", 200);
-  const report = await until(() => found(2, "report"));
-  out.steps.post = p.op_cmd([, 2, "guestPost", report.g, '{"kind":"ping"}']) ?? "sent";
-  await until(() => found(2, "pong"));
-  p.op_cmd([, 2, "guestPost", report.g, '{"kind":"navigate"}']);
-  await until(() => found(2, "about-to-navigate"));
-  await pause(300);
-  // While the next document loads: the relay still binds the old port.
-  out.steps.lateWhileLoading = p.view(2)._guest.post(report.g, '{"kind":"late"}');
-  const load2 = await until(() => calls.find((c) => c.id === 2 && c.t === "load" && c.g === report.g + 1));
-  out.steps.staleAfterLoad = p.view(2)._guest.post(report.g, '{"kind":"late"}');
-  await until(() => found(2, "report-b"));
-  p.op_d([, 3]);
-  const at = calls.length;
-  await pause(1000);
-  out.afterUnmount = calls.slice(at).filter((c) => c.id === 3).length;
-  out.frames = document.querySelectorAll("iframe").length;
-  out.sandbox = [...document.querySelectorAll("iframe")].map((f) => f.getAttribute("sandbox"));
-  out.load2 = !!load2;
-} catch (e) { out.error = String(e && e.stack || e); }
+const out = { steps: {}, counted };
+window.__nsh = { p, calls, make, until, pause, found, out };
+const cases = {
+  async main() {
+    make(2, "/a", 60, true);
+    make(3, "/s", 260, true);
+    const report = await until(() => found(2, "report"));
+    out.steps.post = p.op_cmd([, 2, "guestPost", report.g, '{"kind":"ping"}']) ?? "sent";
+    await until(() => found(2, "pong"));
+    p.op_cmd([, 2, "guestPost", report.g, '{"kind":"navigate"}']);
+    await until(() => found(2, "about-to-navigate"));
+    await pause(300);
+    // The next document is still loading (its response takes 1.5 s): the
+    // relay still binds the old document's port.
+    out.steps.lateWhileLoading = p.view(2)._guest.post(report.g, '{"kind":"late"}');
+    const load2 = await until(() => calls.find((c) => c.id === 2 && c.t === "load" && c.g === report.g + 1));
+    out.steps.staleAfterLoad = p.view(2)._guest.post(report.g, '{"kind":"late"}');
+    await until(() => found(2, "report-b"));
+    p.op_d([, 3]);
+    const at = calls.length;
+    await pause(1000);
+    out.afterUnmount = calls.slice(at).filter((c) => c.id === 3).length;
+    out.sandbox = [...document.querySelectorAll("iframe")].map((f) => f.getAttribute("sandbox"));
+    out.load2 = !!load2;
+  },
+  async nocredentialless() {
+    out.environment = guestsIsolated();
+    make(2, "/a", 60);
+    await pause(1000);
+    out.src = document.querySelector("iframe")?.getAttribute("src") ?? null;
+  },
+  async jar() {
+    make(2, "/c1", 60);
+    await until(() => found(2, "ready"));
+    make(3, "/c2", 260);
+    make(4, "/c3?shared", 460, true);
+    await pause(1000);
+  },
+  async shared() {
+    make(2, "/c1", 60, true);
+    await until(() => found(2, "ready"));
+    make(3, "/c2", 260, true);
+    await until(() => found(3, "ready"));
+  },
+  async objects() {
+    make(2, "/objects", 60);
+    await until(() => found(2, "obj"));
+    await pause(1500);
+  },
+  async hang() {
+    make(2, "/hang-nav", 60);
+    const ready = await until(() => found(2, "ready"));
+    p.op_cmd([, 2, "guestPost", ready.g, '{"kind":"navigate"}']);
+    await pause(2000);
+  },
+  async activation() {
+    make(2, "/tick", 60);
+    await until(() => found(2, "tick"));
+    document.querySelector("#restore").onclick = () => p.view(2)._frameEl.focus({ preventScroll: true });
+    out.ready = true;
+    // The test clicks and presses keys now, then calls finish().
+    await new Promise((r) => { window.__finish = r; });
+  },
+};
+try { await cases[kase](); } catch (e) { out.error = String(e && e.stack || e).replace(/data:text\\/javascript;base64,[A-Za-z0-9+\\/=]+/g, "nsh.js"); }
 out.calls = calls.map((c) => c.t === "msg" ? { ...c, d: c.d.length > 400 ? c.d.slice(0, 400) : c.d } : c);
-document.querySelector("#result").textContent = btoa(unescape(encodeURIComponent(JSON.stringify(out))));
+window.__out = JSON.stringify(out);
 </script>`;
 }
 
-test("guests are opaque, port-bound and generation-checked in Chromium", { skip: !chromium, timeout: 120000 }, async () => {
-  const nsh = await readFile(new URL("./nsh.js", import.meta.url), "utf8");
+/** Headless Chromium over the DevTools protocol, with a disposable profile. */
+async function launch() {
+  const dir = await mkdtemp(join(tmpdir(), "nsh-guest-browser-"));
+  const child = spawn(chromium, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
+    "--mute-audio", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, "profile")}`,
+    "--remote-debugging-port=0", "--window-size=800,800", "about:blank"], { stdio: "ignore" });
+  let endpoint;
+  for (let i = 0; i < 400 && !endpoint; i++) {
+    try {
+      const [port, path] = (await readFile(join(dir, "profile", "DevToolsActivePort"), "utf8")).split("\n");
+      if (port && path) endpoint = `ws://127.0.0.1:${port}${path}`;
+    } catch { /* not yet */ }
+    if (!endpoint) await pause(50);
+  }
+  const ws = new WebSocket(endpoint);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  let next = 1;
+  const waiting = new Map();
+  ws.onmessage = (message) => {
+    const reply = JSON.parse(message.data);
+    const pending = reply.id && waiting.get(reply.id);
+    if (!pending) return;
+    waiting.delete(reply.id);
+    if (reply.error) pending.reject(new Error(JSON.stringify(reply.error)));
+    else pending.resolve(reply.result);
+  };
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = next++;
+    waiting.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params, sessionId }));
+  });
+  async function open(url) {
+    const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    await send("Emulation.setFocusEmulationEnabled", { enabled: true }, sessionId);
+    await send("Page.navigate", { url }, sessionId);
+    const evaluate = async (expression) =>
+      (await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId)).result.value;
+    return {
+      evaluate,
+      async until(expression, ms = 30000) {
+        const end = Date.now() + ms;
+        for (;;) {
+          const value = await evaluate(expression);
+          if (value) return value;
+          if (Date.now() > end) throw new Error(`timed out waiting for ${expression}`);
+          await pause(50);
+        }
+      },
+      async click(x, y) {
+        for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+          await send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" ? "none" : "left", clickCount: 1 }, sessionId);
+        }
+      },
+      async tab() {
+        await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 }, sessionId);
+        await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 }, sessionId);
+      },
+      close: () => send("Target.closeTarget", { targetId }),
+    };
+  }
+  return {
+    open,
+    async close() {
+      ws.close();
+      child.kill();
+      await once(child, "exit");
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+/** The fixture server: every response sets a cookie named after its route. */
+async function fixtures(nsh) {
   const requests = [];
   const server = createServer((req, res) => {
-    requests.push([req.url, req.headers.cookie ?? null]);
     const route = req.url.split("?")[0];
-    const body = { "/host.html": host(nsh), "/a": GUEST_A, "/nested": NESTED, "/b": GUEST_B, "/s": SIBLING }[route];
+    requests.push({ route, url: req.url, cookie: req.headers.cookie ?? "" });
+    if (route === "/hang") return; // never answers
+    const body = {
+      "/host.html": host(nsh), "/a": GUEST_A, "/nested": NESTED, "/b": GUEST_B, "/s": SIBLING, "/tick": TICK,
+      "/hang-nav": HANG_NAV, "/hang-doc": HANG_DOC, "/c1": COOKIE, "/c2": COOKIE, "/c3": COOKIE, "/objects": OBJECT_FLOOD,
+    }[route];
+    const name = route === "/host.html" ? "host" : route.slice(1).replace(/[^a-z0-9]/g, "") || "root";
     const reply = () => {
-      res.writeHead(body ? 200 : 404, { "content-type": "text/html; charset=utf-8", "set-cookie": "session=fixture; Path=/" });
+      res.writeHead(body ? 200 : 404, { "content-type": "text/html; charset=utf-8", "set-cookie": `${name}=1; Path=/` });
       res.end(body ?? "");
     };
     if (route === "/b") setTimeout(reply, 1500);
     else reply();
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  const base = `http://127.0.0.1:${server.address().port}`;
-  const dir = await mkdtemp(join(tmpdir(), "nsh-guest-browser-"));
+  return {
+    base: `http://127.0.0.1:${server.address().port}`,
+    requests,
+    close() { server.closeAllConnections(); server.close(); },
+  };
+}
+
+const kind = (c) => /"kind":"([^"]+)"/.exec(c.d)?.[1];
+
+test("guests in Chromium", { skip: !chromium, timeout: 240000 }, async (t) => {
+  const nsh = await readFile(new URL("./nsh.js", import.meta.url), "utf8");
+  const server = await fixtures(nsh);
+  const browser = await launch();
+  const run = async (kase, drive) => {
+    const page = await browser.open(`${server.base}/host.html?case=${kase}`);
+    try {
+      if (drive) await drive(page);
+      const out = JSON.parse(await page.until("window.__out"));
+      assert.equal(out.error, undefined, out.error);
+      return out;
+    } finally {
+      await page.close();
+    }
+  };
+  const guestRequests = (...routes) => server.requests.filter((r) => routes.includes(r.route));
   try {
-    const { stdout } = await promisify(execFile)(chromium, ["--headless", "--no-sandbox", "--disable-dev-shm-usage",
-      "--disable-gpu", "--mute-audio", "--no-first-run", `--user-data-dir=${join(dir, "profile")}`,
-      "--virtual-time-budget=30000", "--dump-dom", `${base}/host.html`], { timeout: 90000, maxBuffer: 1 << 26 });
-    const encoded = /<pre id="result">([^<]*)<\/pre>/.exec(stdout)?.[1];
-    assert.ok(encoded, "the host page wrote its result");
-    const out = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-    assert.equal(out.error, undefined, out.error);
-    const messages = (id) => out.calls.filter((c) => c.id === id && c.t === "msg");
-    const kind = (c) => /"kind":"([^"]+)"/.exec(c.d)?.[1];
-    const a = messages(2);
-    const report = a.find((c) => kind(c) === "report");
-    const probes = JSON.parse(report.d).report;
-    assert.equal(probes.origin, "null", "opaque origin");
-    assert.equal(probes.parentDocument, "threw:SecurityError", "no access to the player document");
-    assert.equal(probes.parentPlayer, "threw:SecurityError", "no access to the player's relay or bridge");
-    assert.match(probes.cookie, /^threw:/, "no cookies");
-    assert.match(probes.localStorage, /^threw:/, "no storage");
-    assert.equal(probes.popup, "null", "no popups");
-    assert.match(probes.topNavigation, /^threw:/, "no top navigation");
-    assert.equal(report.flags & 4, 0, "the report came on the port");
-    assert.equal(report.flags & 2, 0, "a synthetic click is no activation");
-    const hello = a.find((c) => kind(c) === "window-hello");
-    assert.equal(hello?.flags & 4, 4, "the guest's own window channel is accepted");
-    assert.ok(!out.calls.some((c) => c.t === "msg" && c.d.includes("nested-to-top")), "a nested frame's messages are dropped");
-    assert.ok(a.some((c) => kind(c) === "pong"), "a reply reached the current document");
-    // Whether the next document had loaded 300 ms (virtual time) later varies;
-    // either way the reply may only go to the old document's port.
-    assert.equal(typeof out.steps.lateWhileLoading, "boolean");
-    assert.equal(out.steps.staleAfterLoad, false, "once the next document loaded, the old generation is refused");
-    const reportB = a.find((c) => kind(c) === "report-b");
-    assert.equal(reportB?.g, report.g + 1, "the next document has the next generation");
-    assert.deepEqual(JSON.parse(reportB.d).got, [], "the next document never got a reply meant for the old one");
-    assert.ok(!a.some((c) => kind(c) === "got-late" && c.g !== report.g), "no late reply crossed documents");
-    const s = messages(3);
-    assert.ok(s.some((c) => kind(c) === "sibling"), "the sibling reports on its own view");
-    assert.ok(!a.some((c) => kind(c) === "sibling" || kind(c) === "flood"), "nothing of the sibling's reaches guest A's view");
-    const floods = s.filter((c) => kind(c) === "flood").length;
-    assert.ok(floods > 0 && floods < 100, `a flood is cut before the engine (${floods} delivered)`);
-    assert.ok(!out.calls.some((c) => c.t === "msg" && c.d.includes('"kind":"big"')), "an oversized message never reaches the engine");
-    assert.equal(out.afterUnmount, 0, "nothing comes from an unmounted guest");
-    assert.deepEqual(out.sandbox, ["allow-scripts allow-forms"], "the remaining guest frame's sandbox");
-    assert.ok(!requests.some(([url]) => url.startsWith("/hijack") || url.startsWith("/popup")), "no top navigation or popup request");
+    await t.test("opaque, port-bound, generation-checked, without the host's cookies", async () => {
+      const out = await run("main");
+      const messages = (id) => out.calls.filter((c) => c.id === id && c.t === "msg");
+      const a = messages(2);
+      const report = a.find((c) => kind(c) === "report");
+      const probes = JSON.parse(report.d).report;
+      assert.equal(probes.origin, "null", "opaque origin");
+      assert.equal(probes.parentDocument, "threw:SecurityError", "no access to the player document");
+      assert.equal(probes.parentPlayer, "threw:SecurityError", "no access to the player's relay or bridge");
+      assert.match(probes.cookie, /^threw:/, "no document cookies");
+      assert.match(probes.localStorage, /^threw:/, "no storage");
+      assert.equal(probes.popup, "null", "no popups");
+      assert.match(probes.topNavigation, /^threw:/, "no top navigation");
+      assert.equal(report.flags & 4, 0, "the report came on the port");
+      assert.equal(report.flags & 2, 0, "no activation is reported on the web");
+      assert.ok(!out.calls.some((c) => c.t === "msg" && kind(c) === "window-hello"), "the web takes no window-channel messages");
+      assert.ok(!out.calls.some((c) => c.t === "msg" && c.d.includes("nested-to-top")), "a nested frame's messages are dropped");
+      assert.ok(a.some((c) => kind(c) === "pong"), "a reply reached the current document");
+      assert.equal(out.steps.lateWhileLoading, true, "while the next document loads, the old one still takes replies");
+      const late = a.filter((c) => kind(c) === "got-late");
+      assert.deepEqual(late.map((c) => c.g), [report.g], "the late reply reached the old document only");
+      assert.equal(out.steps.staleAfterLoad, false, "once the next document loaded, the old generation is refused");
+      const reportB = a.find((c) => kind(c) === "report-b");
+      assert.equal(reportB?.g, report.g + 1, "the next document has the next generation");
+      assert.deepEqual(JSON.parse(reportB.d).got, [], "the next document never got a reply meant for the old one");
+      const s = messages(3);
+      assert.ok(s.some((c) => kind(c) === "sibling"), "the sibling reports on its own view");
+      assert.ok(!a.some((c) => kind(c) === "sibling" || kind(c) === "flood"), "nothing of the sibling's reaches guest A's view");
+      const floods = s.filter((c) => kind(c) === "flood").length;
+      assert.ok(floods > 0 && floods < 100, `a flood is cut before the engine (${floods} delivered)`);
+      assert.ok(!out.calls.some((c) => c.t === "msg" && kind(c) === "big"), "an oversized message never reaches the engine");
+      assert.equal(out.afterUnmount, 0, "nothing comes from an unmounted guest");
+      assert.deepEqual(out.sandbox, ["allow-scripts allow-forms"], "the remaining guest frame's sandbox");
+      assert.ok(!server.requests.some((r) => r.route === "/hijack" || r.route === "/popup"), "no top navigation or popup request");
+      const guests = guestRequests("/a", "/nested", "/b", "/s");
+      assert.ok(guests.length >= 4, "the guests' documents were requested");
+      for (const r of guests) assert.doesNotMatch(r.cookie, /\bhost=1\b/, `${r.url} carried the host's cookie`);
+    });
+
+    await t.test("without credentialless the web shows no guest", async () => {
+      const before = guestRequests("/a").length;
+      const out = await run("nocredentialless");
+      assert.equal(out.environment, false, "the environment reports no sandboxed guests");
+      assert.deepEqual(out.calls, [{ id: 2, t: "unsupported" }], "the guest is refused");
+      assert.equal(out.src, null, "the frame loads nothing");
+      assert.equal(guestRequests("/a").length, before, "the guest's URL was never requested");
+    });
+
+    await t.test("a private guest has the page's credentials to itself", async () => {
+      const out = await run("jar");
+      assert.ok(out.calls.some((c) => c.id === 2 && c.t === "load"), "the first private guest loads");
+      assert.ok(out.calls.some((c) => c.id === 3 && c.t === "unsupported"), "a second private guest is refused");
+      assert.ok(out.calls.some((c) => c.id === 4 && c.t === "unsupported"), "a shared guest after a private one is refused");
+      assert.deepEqual(guestRequests("/c2", "/c3"), [], "neither refused guest was requested");
+    });
+
+    await t.test("shared guests share one cookie jar (why private guests are one per page)", async () => {
+      const out = await run("shared");
+      assert.ok(out.calls.some((c) => c.id === 3 && c.t === "load"), "both shared guests load");
+      const [second] = guestRequests("/c2");
+      assert.match(second.cookie, /\bc1=1\b/, "Chromium's credentialless partition is one per page");
+      assert.doesNotMatch(second.cookie, /\bhost=1\b/, "and holds none of the host's cookies");
+    });
+
+    await t.test("the relay serializes only what it forwards", async () => {
+      const out = await run("objects");
+      const forwarded = out.calls.filter((c) => c.t === "msg" && kind(c) === "obj").length;
+      assert.ok(forwarded > 0 && forwarded < 400, `the flood is cut (${forwarded} forwarded)`);
+      assert.equal(out.counted.stringified, forwarded, "JSON.stringify ran only for forwarded messages");
+      assert.ok(out.counted.encoded <= forwarded, `the relay encoded no dropped message (${out.counted.encoded} encodes)`);
+    });
+
+    await t.test("a document that never finishes loading cannot speak for its predecessor", async () => {
+      const out = await run("hang");
+      assert.ok(guestRequests("/hang-doc").length === 1 && guestRequests("/hang").length === 1, "the hanging document was shown");
+      const forged = out.calls.filter((c) => c.t === "msg" && kind(c) === "forged");
+      assert.deepEqual(forged, [], "nothing of the next document is credited to the previous one");
+      assert.ok(!out.calls.some((c) => c.t === "load" && c.g > 1), "the hanging document was never numbered");
+    });
+
+    await t.test("host clicks and focus moves are no guest activation", async () => {
+      const out = await run("activation", async (page) => {
+        await page.until("window.__nsh?.out.ready");
+        // A host button that gives the guest's frame the focus.
+        await page.click(320, 25);
+        await pause(400);
+        await page.evaluate(`window.__nsh.out.debug = { active: document.activeElement?.tagName, focus: document.hasFocus(), ua: navigator.userActivation.isActive }`);
+        const mark = await page.evaluate("window.__nsh.calls.length");
+        // A host button, then Tab into the guest.
+        await page.click(100, 25);
+        await page.tab();
+        await page.tab();
+        await pause(400);
+        await page.evaluate(`window.__nsh.out.mark = ${mark}; window.__finish()`);
+      });
+      const ticks = out.calls.filter((c) => c.t === "msg" && kind(c) === "tick");
+      const focused = ticks.filter((c) => c.flags & 1);
+      const trace = ticks.map((c) => `${out.calls.indexOf(c) < out.mark ? "a" : "b"}${c.flags}`).join(" ") + " " + JSON.stringify(out.debug);
+      assert.ok(focused.some((c) => out.calls.indexOf(c) < out.mark), "the restore button focused the guest: " + trace);
+      assert.ok(focused.some((c) => out.calls.indexOf(c) >= out.mark), "Tab focused the guest");
+      assert.ok(ticks.every((c) => !JSON.parse(c.d).own), "the guest itself was never activated");
+      assert.deepEqual(ticks.filter((c) => c.flags & 2), [], "no message is reported activated");
+    });
   } finally {
+    await browser.close();
     server.close();
-    await rm(dir, { recursive: true, force: true });
   }
 });

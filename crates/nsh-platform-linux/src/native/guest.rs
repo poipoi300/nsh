@@ -20,25 +20,31 @@
 //!   decisions or script messages, so frames are told apart by NSH's own
 //!   scripts in the isolated world. A second user script of that world runs
 //!   at the start of every document of the guest's frame (a direct child of
-//!   the outer document; nested frames are left alone). It picks a random
-//!   document id, reports the new document to the host (which makes it the
-//!   current generation), owns the guest's document port (offered to the
-//!   page as `"nsh-guest-port"` on its own window once it loaded) and posts
-//!   the page's port messages to the host with that id, with the focus and
-//!   transient activation of the guest's own document. It hands the relay a
-//!   reply port tagged with the id; the host names the current id to the
-//!   relay, which binds replies to that port only. A message or reply of a
-//!   document that was replaced carries an id or generation that is no
-//!   longer current and is dropped; a reply can never reach the replacing
-//!   document (its port belongs to the old one). The generation changes
-//!   when the new document starts (WebKitGTK reports no navigation start
-//!   for frames): until then the old document is current.
+//!   the outer document; nested frames are left alone), before any script
+//!   of the page, and takes the natives it uses then (the DOM it shares
+//!   with the page can shadow `document`'s methods by name later). It picks
+//!   a random document id, reports the new document to the host (which
+//!   makes it the current generation and reports its `Load`), owns the
+//!   guest's document port (offered to the page as `"nsh-guest-port"` on
+//!   its own window once it loaded) and posts the page's port messages to
+//!   the host with that id, with the focus and transient activation of the
+//!   guest's own document. It hands the relay a reply port tagged with the
+//!   id; the host names the current id to the relay, which binds replies to
+//!   that port only. A message or reply of a document that was replaced
+//!   carries an id or generation that is no longer current and is dropped;
+//!   a reply can never reach the replacing document (its port belongs to
+//!   the old one). An `about:` document gets no port, but is a new
+//!   document all the same. The generation changes when the new document
+//!   starts (WebKitGTK reports no navigation start for frames): until then
+//!   the old document is current. This happens whether or not the app
+//!   listens, so a guest's ref always knows its document.
 //! - **Sender validation at the boundary**: each message is a plain object
 //!   one of NSH's scripts built; its fields are read one by one from the
 //!   `JSCValue` (never parsed as JSON), the message's length is checked
-//!   before its text is copied, and the core's ingress gate
-//!   ([`nsh_core::guest::GuestChannel::admit_message`]) runs before
-//!   anything is queued for the engine.
+//!   and the core's ingress gate ([`nsh_core::guest::GuestChannel::admit`])
+//!   runs on it before the text is copied or anything is queued for the
+//!   engine. `Load`s are paced by the channel's load bucket; one held back
+//!   goes out from a timer once the bucket allows.
 //! - **Navigation**: subframe and top-level navigation have separate
 //!   policies. Frames may load HTTP(S) the app's `webview` capability
 //!   allows, `about:`, `data:` and `blob:`; everything else, and every new
@@ -52,13 +58,18 @@
 //! - Permission requests are denied, the context menu is off, and
 //!   developer extras and automatic windows are disabled.
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+    sync::Arc,
+    time::Instant,
+};
 
 use gtk4::{gio, glib, prelude::*};
 use nsh_core::{
     EventKind,
     guest::{
-        GuestChannel, GuestChannelKind, GuestConfig, GuestGeneration, GuestTermination,
+        GuestChannel, GuestChannelKind, GuestConfig, GuestGeneration, GuestLoad, GuestTermination,
         RELAY_SCRIPT, is_guest_url, wire,
     },
 };
@@ -116,17 +127,45 @@ pub(super) fn classify(
     }
 }
 
+/// A message's text, not yet copied: its JavaScript string and its UTF-16
+/// length (a lower bound of its UTF-8 bytes, checked by the gate first).
+pub(super) struct Text {
+    value: javascriptcore::Value,
+    pub(super) units: usize,
+}
+
+impl Text {
+    /// The text, if it survives the copy intact (JavaScriptCore turns a
+    /// string with lone surrogates into another one).
+    pub(super) fn read(&self) -> Option<String> {
+        let text = self.value.to_str().to_string();
+        (text.encode_utf16().count() == self.units).then_some(text)
+    }
+}
+
+impl std::fmt::Debug for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.read())
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.units == other.units && self.read() == other.read()
+    }
+}
+
 /// A message one of NSH's scripts posted, read field by field.
 #[derive(Debug, PartialEq)]
 pub(super) enum Envelope {
     /// `{ t: "doc", id }`: a guest document started.
     Document(String),
-    /// `{ t: "loaded", id }`: it loaded (its port was offered).
-    Loaded(String),
+    /// `{ t: "blank" }`: an `about:` document started (it gets no port).
+    Blank,
     /// `{ t: "msg", id, d, f, a, c: "port" }`: from its document port.
     Port {
         id: String,
-        data: String,
+        text: Text,
         focused: bool,
         activated: bool,
     },
@@ -134,7 +173,7 @@ pub(super) enum Envelope {
     /// through the relay.
     Window {
         generation: GuestGeneration,
-        data: String,
+        text: Text,
         focused: bool,
         activated: bool,
     },
@@ -175,9 +214,9 @@ fn generation(value: &javascriptcore::Value) -> Option<GuestGeneration> {
     (n >= 1.0 && n.fract() == 0.0 && n < 9.0e15).then(|| GuestGeneration::from_raw(n as u64))
 }
 
-/// Reads `value`. A message's text is copied only once its UTF-16 length is
-/// within `max_bytes` (a UTF-8 encoding is never shorter than the UTF-16
-/// one).
+/// Reads `value`. A message's text is not copied: its UTF-16 length is
+/// checked against `max_bytes` (a UTF-8 encoding is never shorter than the
+/// UTF-16 one), and the copy waits for the core's gate ([`Text::read`]).
 pub(super) fn read_envelope(
     value: &javascriptcore::Value,
     max_bytes: usize,
@@ -190,9 +229,7 @@ pub(super) fn read_envelope(
         "doc" => Ok(Envelope::Document(
             document_id(value).ok_or(Malformed::Shape)?,
         )),
-        "loaded" => Ok(Envelope::Loaded(
-            document_id(value).ok_or(Malformed::Shape)?,
-        )),
+        "blank" => Ok(Envelope::Blank),
         "msg" => {
             let channel = string(value, "c")
                 .and_then(|c| GuestChannelKind::parse(&c))
@@ -223,17 +260,21 @@ pub(super) fn read_envelope(
                     .object_get_property(name)
                     .is_some_and(|v| v.is_boolean() && v.to_boolean())
             };
-            let (data, focused, activated) = (data.to_str().to_string(), flag("f"), flag("a"));
+            let text = Text {
+                value: data,
+                units: length as usize,
+            };
+            let (focused, activated) = (flag("f"), flag("a"));
             Ok(match (id, g) {
                 (Some(id), _) => Envelope::Port {
                     id,
-                    data,
+                    text,
                     focused,
                     activated,
                 },
                 (None, Some(generation)) => Envelope::Window {
                     generation,
-                    data,
+                    text,
                     focused,
                     activated,
                 },
@@ -251,34 +292,54 @@ fn document_script(config: &GuestConfig) -> String {
     format!(
         r#"(() => {{
   "use strict";
-  if (window === window.top || window.parent !== window.top || location.href === "about:blank") return;
+  if (window === window.top || window.parent !== window.top) return;
+  // The natives used later, taken before any script of the page runs: the
+  // DOM this world shares with the page can shadow `document`'s methods by
+  // name (`<form name="hasFocus">`), never these.
   const handler = window.webkit.messageHandlers.{HANDLER};
+  const post = handler.postMessage.bind(handler);
+  const doc = document, win = window, up = parent, nav = navigator;
+  const hasFocus = Document.prototype.hasFocus;
+  const userActivation = Object.getOwnPropertyDescriptor(Navigator.prototype, "userActivation")?.get;
+  const isActive = typeof UserActivation === "function"
+    ? Object.getOwnPropertyDescriptor(UserActivation.prototype, "isActive")?.get
+    : undefined;
+  const stringify = JSON.stringify;
+  const encoder = new TextEncoder(), encode = TextEncoder.prototype.encode;
+  const now = performance.now.bind(performance);
+  const malformed = /\p{{Cs}}/u;
+  // A new document all the same, but no port: nothing of NSH's runs in it.
+  if (location.protocol === "about:") {{ post({{ t: "blank" }}); return; }}
   const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
   const max = {max}, burst = {burst}, rate = {rate};
-  const encoder = new TextEncoder();
-  let credit = burst, last = performance.now();
+  let credit = burst, last = now();
   const toHost = new MessageChannel();
   const toGuest = new MessageChannel();
-  handler.postMessage({{ t: "doc", id }});
-  parent.postMessage({{ nshGuestDocument: id }}, "*", [toHost.port2]);
+  post({{ t: "doc", id }});
+  up.postMessage({{ nshGuestDocument: id }}, "*", [toHost.port2]);
   toHost.port1.onmessage = (event) => toGuest.port1.postMessage(event.data);
   toGuest.port1.onmessage = (event) => {{
-    let text;
-    try {{ text = typeof event.data === "string" ? event.data : JSON.stringify(event.data); }} catch {{ return; }}
-    if (typeof text !== "string" || text.length > max || encoder.encode(text).length > max) return;
-    const now = performance.now();
-    credit = Math.min(burst, credit + (Math.max(0, now - last) * rate) / 1000);
-    last = now;
+    // A token first: nothing else is done with a message past the rate.
+    const at = now();
+    credit = Math.min(burst, credit + (Math.max(0, at - last) * rate) / 1000);
+    last = at;
     if (credit < 1) return;
     credit -= 1;
-    const focused = document.hasFocus();
-    const activated = focused && navigator.userActivation?.isActive === true;
-    handler.postMessage({{ t: "msg", id, d: text, f: focused, a: activated, c: "port" }});
+    let text = event.data;
+    if (typeof text === "string") {{
+      if (text.length > max) return;
+    }} else {{
+      try {{ text = stringify(text); }} catch {{ return; }}
+    }}
+    if (typeof text !== "string" || text.length > max) return;
+    if (text.length * 3 > max && encode.call(encoder, text).length > max) return;
+    if (malformed.test(text)) return;
+    const focused = hasFocus.call(doc);
+    const activation = userActivation?.call(nav);
+    const activated = focused && activation != null && isActive?.call(activation) === true;
+    post({{ t: "msg", id, d: text, f: focused, a: activated, c: "port" }});
   }};
-  addEventListener("load", () => {{
-    handler.postMessage({{ t: "loaded", id }});
-    window.postMessage("nsh-guest-port", "*", [toGuest.port2]);
-  }}, {{ once: true }});
+  win.addEventListener("load", () => win.postMessage("nsh-guest-port", "*", [toGuest.port2]), {{ once: true }});
 }})();"#,
         max = ingress.max_message_bytes,
         burst = ingress.burst,
@@ -299,6 +360,8 @@ fn bootstrap(config: &GuestConfig) -> String {
         "burst": options.ingress.burst,
         "perSecond": options.ingress.per_second,
         "hostDocuments": true,
+        // Each guest has an ephemeral session that keeps no cookies instead.
+        "credentialless": false,
     });
     format!(
         "{RELAY_SCRIPT}\n(() => {{\n  const handler = window.webkit.messageHandlers.{HANDLER};\n  const host = {{ send(message) {{ handler.postMessage(message); }} }};\n  const frame = document.createElement(\"iframe\");\n  window.__nshGuest = nshGuestRelay(frame, {relay_config}, host);\n  document.body.append(frame);\n}})();"
@@ -316,10 +379,12 @@ struct Shared {
     document: std::cell::RefCell<Option<(String, GuestGeneration)>>,
     /// NSH asked for its outer document; its navigation is not decided yet.
     outer_pending: Cell<bool>,
-    /// The outer document finished loading: main-frame loads now are not NSH's.
+    /// The outer document committed: main-frame loads now are not NSH's.
     outer_loaded: Cell<bool>,
     /// The guest ended (it reports nothing more).
     ended: Cell<bool>,
+    /// A timer will hand on the `Load` the load bucket held back.
+    load_timer: Cell<bool>,
     /// The boundary's clock.
     started: Instant,
 }
@@ -349,83 +414,142 @@ impl Shared {
             .emit(EventKind::Message, || wire::terminated(generation, &reason));
     }
 
-    /// One of NSH's scripts posted `value`: the boundary.
-    fn receive(&self, web: &WebView, value: &javascriptcore::Value) {
-        if self.ended.get() || !self.emitter.listens(EventKind::Message) {
+    /// The current document's generation, if its id is `id`.
+    fn current(&self, id: &str) -> Option<GuestGeneration> {
+        self.document
+            .borrow()
+            .as_ref()
+            .filter(|(current, _)| current == id)
+            .map(|(_, g)| *g)
+    }
+
+    /// One of NSH's scripts posted `value`: the boundary. Documents are
+    /// tracked whether or not the app listens; messages are taken only
+    /// while it does (nothing would hand them on).
+    fn receive(self: &Rc<Self>, web: &WebView, value: &javascriptcore::Value) {
+        if self.ended.get() {
             return;
         }
-        let max = self.channel.policy().max_message_bytes;
-        let current = |id: &str| {
-            self.document
-                .borrow()
-                .as_ref()
-                .filter(|(current, _)| current == id)
-                .map(|(_, g)| *g)
-        };
-        let (generation, data, focused, activated, channel) = match read_envelope(value, max) {
+        let listening = self.emitter.listens(EventKind::Message);
+        match read_envelope(value, self.channel.policy().max_message_bytes) {
             Ok(Envelope::Document(id)) => {
-                if current(&id).is_some() {
-                    return;
+                if self.current(&id).is_none() {
+                    self.start(web, Some(id), listening);
                 }
-                let Some(generation) = self.channel.navigate() else {
-                    return;
-                };
-                // The relay closes the old document's reply port and binds
-                // this one's.
-                web.evaluate_javascript(
-                    &format!(
-                        "window.__nshGuest && window.__nshGuest.document({}, \"{id}\")",
-                        generation.get()
-                    ),
-                    Some(&self.world),
-                    None,
-                    None::<&gio::Cancellable>,
-                    |_| {},
-                );
-                *self.document.borrow_mut() = Some((id, generation));
-                return;
             }
-            Ok(Envelope::Loaded(id)) => {
-                if let Some(generation) = current(&id)
-                    && self.channel.is_current(generation)
-                {
-                    self.emitter
-                        .emit(EventKind::Message, || wire::load(generation));
+            // The frame's first, empty document is no document of the
+            // guest's; a later `about:` one replaces the current document.
+            Ok(Envelope::Blank) => {
+                if self.channel.current().is_some() {
+                    self.start(web, None, listening);
                 }
-                return;
             }
             Ok(Envelope::Port {
                 id,
-                data,
+                text,
                 focused,
                 activated,
-            }) => {
-                let Some(generation) = current(&id) else {
-                    return;
-                };
-                (generation, data, focused, activated, GuestChannelKind::Port)
+            }) if listening => {
+                if let Some(generation) = self.current(&id) {
+                    self.admit(
+                        generation,
+                        &text,
+                        focused,
+                        activated,
+                        GuestChannelKind::Port,
+                    );
+                }
             }
             Ok(Envelope::Window {
                 generation,
-                data,
+                text,
                 focused,
                 activated,
-            }) => (
-                generation,
-                data,
-                focused,
-                activated,
-                GuestChannelKind::Window,
-            ),
-            Err(_) => return,
-        };
-        let now = self.started.elapsed();
-        if let Ok(payload) = self
-            .channel
-            .admit_message(now, generation, data, focused, activated, channel)
-        {
-            self.emitter.emit(EventKind::Message, || payload);
+            }) if listening => {
+                self.admit(
+                    generation,
+                    &text,
+                    focused,
+                    activated,
+                    GuestChannelKind::Window,
+                );
+            }
+            _ => {}
         }
+    }
+
+    /// A new guest document (`id`, or `None`: an `about:` one with no
+    /// port) started: it becomes current, the relay closes the old
+    /// document's reply port and binds this one's, and its `Load` goes to
+    /// the app as the load bucket allows.
+    fn start(self: &Rc<Self>, web: &WebView, id: Option<String>, listening: bool) {
+        let Some(generation) = self.channel.navigate() else {
+            return;
+        };
+        let named = id
+            .as_ref()
+            .map_or("null".to_owned(), |id| format!("\"{id}\""));
+        web.evaluate_javascript(
+            &format!(
+                "window.__nshGuest && window.__nshGuest.document({}, {named})",
+                generation.get()
+            ),
+            Some(&self.world),
+            None,
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
+        // An `about:` document's empty id never matches a document's.
+        *self.document.borrow_mut() = Some((id.unwrap_or_default(), generation));
+        if listening {
+            let verdict = self.channel.admit_load(self.started.elapsed(), generation);
+            self.load(verdict);
+        }
+    }
+
+    /// Acts on the load bucket's verdict: emits the `Load`, or arms a timer
+    /// for one held back.
+    fn load(self: &Rc<Self>, verdict: GuestLoad) {
+        match verdict {
+            GuestLoad::Emit(payload) => self.emitter.emit(EventKind::Message, || payload),
+            GuestLoad::Later(wait) if !self.load_timer.replace(true) => {
+                let shared: Weak<Self> = Rc::downgrade(self);
+                glib::timeout_add_local_once(wait, move || {
+                    let Some(shared) = shared.upgrade() else {
+                        return;
+                    };
+                    shared.load_timer.set(false);
+                    if !shared.ended.get() {
+                        let verdict = shared.channel.flush_load(shared.started.elapsed());
+                        shared.load(verdict);
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The gate for a message of document `generation`, before its text is
+    /// copied; the copy is checked again (exact UTF-8 size, intact text).
+    fn admit(
+        &self,
+        generation: GuestGeneration,
+        text: &Text,
+        focused: bool,
+        activated: bool,
+        channel: GuestChannelKind,
+    ) {
+        let now = self.started.elapsed();
+        if self.channel.admit(now, generation, text.units).is_err() {
+            return;
+        }
+        let max = self.channel.policy().max_message_bytes;
+        let Some(data) = text.read().filter(|data| data.len() <= max) else {
+            self.channel.cancel();
+            return;
+        };
+        let payload = wire::message(generation, data, focused, Some(activated), channel);
+        self.emitter.emit(EventKind::Message, || payload);
     }
 }
 
@@ -458,6 +582,7 @@ impl GuestHost {
             outer_pending: Cell::new(false),
             outer_loaded: Cell::new(false),
             ended: Cell::new(false),
+            load_timer: Cell::new(false),
             started: Instant::now(),
         });
         let session = NetworkSession::new_ephemeral();
@@ -517,7 +642,10 @@ impl GuestHost {
                         web.stop_loading();
                         shared.end(web, GuestTermination::HostNavigation);
                     }
-                    webkit6::LoadEvent::Finished if !shared.ended.get() => {
+                    // Committed, not finished: the outer document finishes
+                    // only once the guest's frame does, which a guest can
+                    // put off for ever.
+                    webkit6::LoadEvent::Committed if !shared.ended.get() => {
                         shared.outer_loaded.set(true);
                     }
                     _ => {}

@@ -8,33 +8,41 @@
 //! (`allow-scripts` and `allow-forms` by default, never
 //! `allow-same-origin`, popups, top navigation, modals or downloads). NSH's
 //! relay in the outer document (`guest_relay.js`) is the only code that
-//! talks to the app, and it accepts messages only from the guest's own
-//! window. The page talks to the app in one of two ways:
+//! talks to the app. The page talks to the app in one of two ways:
 //!
-//! - **Document port** (recommended): once each guest document has loaded,
-//!   NSH posts the string `"nsh-guest-port"` with a transferred
-//!   `MessagePort` to it: from its parent on the web, from the document's
-//!   own window on WebKitGTK (NSH's script in the guest's isolated world).
-//!   A page takes the first such message whose `source` is `parent` or
-//!   `window`. Messages it posts on that port reach the app with that
-//!   document's generation, and the app's replies ([`GuestRef::post`]) go
-//!   only to that port. A port belongs to one document: a reply can never
-//!   reach the document that replaced it.
-//! - **Window**: `parent.postMessage(json, "*")`. Accepted from the guest's
-//!   window only, stamped with the generation current when the relay
-//!   received it ([`GuestChannelKind::Window`]): a message sent just before
-//!   a navigation can be attributed to the next document. Replies still go
-//!   to the document port only.
+//! - **Document port** (recommended, the only way on the web): once each
+//!   guest document has loaded, NSH posts the string `"nsh-guest-port"`
+//!   with a transferred `MessagePort` to it: from its parent on the web,
+//!   from the document's own window on WebKitGTK (NSH's script in the
+//!   guest's isolated world). A page takes the first such message whose
+//!   `source` is `parent` or `window`. Messages it posts on that port reach
+//!   the app with that document's generation, and the app's replies
+//!   ([`GuestRef::post`]) go only to that port. A port belongs to one
+//!   document: a reply can never reach the document that replaced it.
+//! - **Window** (WebKitGTK only): `parent.postMessage(json, "*")`. Accepted
+//!   from the guest's window only, stamped with the generation current when
+//!   the relay received it ([`GuestChannelKind::Window`]): a message sent
+//!   just before a navigation can be attributed to the next document.
+//!   WebKitGTK numbers a document before any script of it runs, so a
+//!   document never speaks for the one before it. The web takes no window
+//!   messages: there a document is numbered only once it loaded, and every
+//!   document of the frame shares one window, so one that never finishes
+//!   loading could speak for its predecessor. Replies go to the document
+//!   port only.
 //!
 //! Every message carries a [`GuestGeneration`] NSH issues per guest
-//! document, and the focus and transient user activation the engine
-//! measured when NSH received it: nothing the page sends can set them. A
-//! new document (a navigation of the guest's frame, a reload), a crash, an
-//! unmount or a replacement invalidates the generation; from then on
-//! messages of the old one are dropped in both directions. The web numbers
-//! a document when it loads, WebKitGTK when it starts (neither engine
-//! reports when a frame's navigation starts); until then the old document
-//! is current, and its replies still reach only it.
+//! document and the focus NSH measured when it received it; WebKitGTK also
+//! reports the guest's own transient user activation, which the web cannot
+//! attest ([`GuestMessage::activated`], [`GuestCapabilities`]). Nothing the
+//! page sends sets them. A new document (a navigation of the guest's frame,
+//! a reload, `document.open`, `about:blank`), a crash, an unmount or a
+//! replacement invalidates the generation; from then on messages of the
+//! old one are dropped in both directions. The web numbers a document when
+//! it loads, WebKitGTK when it starts (neither engine reports when a
+//! frame's navigation starts); until then the old document is current, and
+//! its replies still reach only it. On the web a document that never
+//! finishes loading is never numbered: it shows, but gets no port and can
+//! send nothing, and no [`GuestEvent::Load`] reports it.
 //!
 //! Ingress limits ([`GuestIngressPolicy`]) apply at the platform's first
 //! host-side boundary, before any message is queued for the engine or its
@@ -42,12 +50,23 @@
 //! bytes, a token bucket (burst and sustained rate, on the clock the
 //! platform passes) and a bound on the messages delivered but not yet
 //! handled. A rejected message is dropped without an event of its own.
+//! NSH's scripts take a token before they serialize or measure a message.
+//! `Load` events have a bucket of their own and at most one waits for the
+//! app ([`GuestChannel::admit_load`]): a flood of documents is paced, and
+//! the latest document is always reported, perhaps later.
+//!
+//! Credentials: a guest never sees the app's cookies or storage. On
+//! WebKitGTK each guest has an ephemeral session that keeps none; on the
+//! web guests are `credentialless` frames, which share the one store
+//! Chromium keeps per page ([`GuestOptions::shared_credentials`]).
 //!
 //! Only platforms that meet the whole contract show guests
 //! ([`sandboxed_guest_available`](crate::element::sandboxed_guest_available),
-//! [`crate::platform::Environment::sandboxed_guests`]): the web and Linux
-//! with WebKitGTK. Elsewhere the core never hands the guest's URL to the
-//! platform and the element reports [`GuestTermination::Unsupported`].
+//! [`sandboxed_guest_capabilities`](crate::element::sandboxed_guest_capabilities),
+//! [`crate::platform::Environment::sandboxed_guests`]): the web in browsers
+//! with `credentialless` frames, and Linux with WebKitGTK. Elsewhere the
+//! core never hands the guest's URL to the platform and the element reports
+//! [`GuestTermination::Unsupported`].
 
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -148,6 +167,58 @@ pub struct GuestOptions {
     pub permissions: GuestPermissions,
     /// How much it may send the app.
     pub ingress: GuestIngressPolicy,
+    /// The guest may share its credentials (cookies and the like) with the
+    /// page's other guests that allow it too (default no). Where every
+    /// guest has credentials of its own
+    /// ([`GuestCapabilities::separate_credentials`]) this changes nothing;
+    /// on the web, whose guests in one page share one store, a guest that
+    /// does not allow it is shown only while no other guest has used the
+    /// page's store, and no other guest is shown after it.
+    pub shared_credentials: bool,
+}
+
+/// What a platform's guests can promise
+/// ([`sandboxed_guest_capabilities`](crate::element::sandboxed_guest_capabilities),
+/// [`crate::platform::Environment::sandboxed_guests`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GuestCapabilities {
+    /// Guests show here (see the module doc for what that takes).
+    pub available: bool,
+    /// The engine attests that the user activated the guest itself
+    /// ([`GuestMessage::activated`] is `Some`). The web cannot: the relay
+    /// runs in the app's page, whose activation the app's own clicks set
+    /// too.
+    pub activation: bool,
+    /// Each guest has a credential store of its own (WebKitGTK: an
+    /// ephemeral network session per guest that keeps no cookies). On the
+    /// web every guest of a page shares the one `credentialless` store
+    /// Chromium keeps per page ([`GuestOptions::shared_credentials`]).
+    pub separate_credentials: bool,
+}
+
+impl GuestCapabilities {
+    /// Guests that show, with neither attested activation nor credentials
+    /// of their own (add them with the `with_` methods).
+    pub fn isolated() -> Self {
+        Self {
+            available: true,
+            ..Self::default()
+        }
+    }
+
+    /// With [`activation`](Self::activation) set to `yes`.
+    pub fn with_activation(mut self, yes: bool) -> Self {
+        self.activation = yes;
+        self
+    }
+
+    /// With [`separate_credentials`](Self::separate_credentials) set to
+    /// `yes`.
+    pub fn with_separate_credentials(mut self, yes: bool) -> Self {
+        self.separate_credentials = yes;
+        self
+    }
 }
 
 /// One guest document, as NSH numbers them: a new document (a navigation
@@ -176,8 +247,10 @@ impl GuestGeneration {
 pub enum GuestChannelKind {
     /// The document's own port: its generation is exact.
     Port,
-    /// `parent.postMessage` from the guest's window: its generation is the
-    /// one current when the relay received it.
+    /// `parent.postMessage` from the guest's window (WebKitGTK only): its
+    /// generation is the one current when the relay received it. The web
+    /// takes no window messages: there the relay cannot tell which document
+    /// of the frame sent one.
     Window,
 }
 
@@ -211,13 +284,18 @@ pub struct GuestMessage {
     /// The message as JSON text (at most
     /// [`GuestIngressPolicy::max_message_bytes`] bytes, not yet parsed).
     pub data: String,
-    /// The guest's frame had the focus when the relay received it.
+    /// The guest's frame had the focus when NSH received it. On the web
+    /// this is the app page's focus: the frame is its focused element,
+    /// which the app's own code or a Tab from the app can make it.
     pub focused: bool,
-    /// The user had just activated the page (a real click or key, the
-    /// engine's transient activation) and the guest's frame had the focus.
-    /// Synthetic events, other frames and the app's own clicks never set
-    /// it.
-    pub activated: bool,
+    /// Whether the user had just activated the guest itself (a real click
+    /// or key in it, the engine's transient activation) while it had the
+    /// focus: `Some` where the engine attests it (WebKitGTK; see
+    /// [`GuestCapabilities::activation`]), `None` where it cannot (the
+    /// web, where the app page's activation is all the relay sees and the
+    /// app's own clicks set it too). Synthetic events, other frames and
+    /// the app's own clicks never make it `Some(true)`.
+    pub activated: Option<bool>,
     /// Which way it came.
     pub channel: GuestChannelKind,
 }
@@ -226,7 +304,10 @@ pub struct GuestMessage {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestTermination {
-    /// This platform cannot isolate guests: the URL was never loaded.
+    /// This platform cannot isolate guests, or not this one (the web: the
+    /// browser has no `credentialless` frames, or the guest's credentials
+    /// would be shared, see [`GuestOptions::shared_credentials`]): the URL
+    /// was never loaded.
     Unsupported,
     /// The URL is not HTTP(S), or the app's `webview` capability does not
     /// allow it: it was never loaded.
@@ -243,9 +324,15 @@ pub enum GuestTermination {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuestEvent {
-    /// A guest document loaded; its port was offered to it.
+    /// A new guest document: WebKitGTK reports it as it starts, the web
+    /// once it loaded (the web reports nothing earlier). Its port is
+    /// offered to it once it loaded. Loads are paced like messages, with a
+    /// bucket of their own (a message flood never holds one back), and at
+    /// most one waits for the app: documents that start meanwhile fold into
+    /// it, and `generation` is the document current when the app handles
+    /// it. The latest document is always reported, only perhaps later.
     Load {
-        /// The document.
+        /// The current document.
         generation: GuestGeneration,
     },
     /// The guest sent a message.
@@ -301,6 +388,23 @@ pub struct GuestCounts {
     pub dropped: u64,
     /// Replies the app posted that the platform was asked to send.
     pub posted: u64,
+    /// `Load` events handed on to the engine.
+    pub loads: u64,
+}
+
+/// What to do about a guest document's `Load`
+/// ([`GuestChannel::admit_load`], [`GuestChannel::flush_load`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuestLoad {
+    /// Hand this payload to the engine now.
+    Emit(crate::EventPayload),
+    /// The load bucket is empty: call [`GuestChannel::flush_load`] after
+    /// this long.
+    Later(Duration),
+    /// Nothing to hand on (a `Load` already waits for the app and will
+    /// report the current document, nothing is owed, or the guest closed).
+    Nothing,
 }
 
 /// The URL and options of a guest, as the platform reads them when it makes
@@ -342,7 +446,48 @@ struct State {
     bucket: Bucket,
     /// Admitted, not yet delivered or dropped.
     pending: usize,
+    /// The `Load` events' own bucket (the policy's burst and rate).
+    loads: Bucket,
+    /// A `Load` was handed on and the app has not handled it yet.
+    load_waiting: bool,
+    /// A document started whose `Load` was not handed on yet.
+    load_owed: bool,
     counts: GuestCounts,
+}
+
+impl Bucket {
+    /// Refills for the time since the last refill, at `per_second` up to
+    /// `burst` messages. A clock that goes backwards does not refill (and
+    /// does not move the reference back).
+    fn refill(&mut self, now: Duration, burst: u32, per_second: u32) {
+        let capacity = u64::from(burst) * TOKEN;
+        if let Some(last) = self.last {
+            let elapsed = now.saturating_sub(last);
+            // tokens per millisecond = per_second * TOKEN / 1000 = per_second.
+            let refill = elapsed.as_millis().saturating_mul(u128::from(per_second));
+            let refill = u64::try_from(refill).unwrap_or(u64::MAX);
+            self.tokens = self.tokens.saturating_add(refill).min(capacity);
+        }
+        if self.last.is_none_or(|last| now > last) {
+            self.last = Some(now);
+        }
+    }
+
+    /// Takes a token, if one is there.
+    fn take(&mut self) -> bool {
+        let ok = self.tokens >= TOKEN;
+        if ok {
+            self.tokens -= TOKEN;
+        }
+        ok
+    }
+
+    /// How long until a token is there at `per_second` (none: never).
+    fn wait(&self, per_second: u32) -> Option<Duration> {
+        let missing = TOKEN.saturating_sub(self.tokens);
+        (per_second > 0)
+            .then(|| Duration::from_millis(missing.div_ceil(u64::from(per_second)).max(1)))
+    }
 }
 
 /// What a guest's platform side and the core share: the current generation,
@@ -368,6 +513,9 @@ impl GuestChannel {
                 open: true,
                 bucket: Bucket { tokens, last: None },
                 pending: 0,
+                loads: Bucket { tokens, last: None },
+                load_waiting: false,
+                load_owed: false,
                 counts: GuestCounts::default(),
             }),
         }
@@ -468,29 +616,79 @@ impl GuestChannel {
             return Err(GuestRejection::TooLarge);
         }
         // Refill before the queue check, so time spent waiting counts.
-        let capacity = u64::from(self.policy.burst) * TOKEN;
-        if let Some(last) = state.bucket.last {
-            let elapsed = now.saturating_sub(last);
-            // tokens per millisecond = per_second * TOKEN / 1000 = per_second.
-            let refill = elapsed
-                .as_millis()
-                .saturating_mul(u128::from(self.policy.per_second));
-            let refill = u64::try_from(refill).unwrap_or(u64::MAX);
-            state.bucket.tokens = state.bucket.tokens.saturating_add(refill).min(capacity);
-        }
-        // A clock that goes backwards does not refill (and does not move
-        // the reference back).
-        if state.bucket.last.is_none_or(|last| now > last) {
-            state.bucket.last = Some(now);
-        }
+        state
+            .bucket
+            .refill(now, self.policy.burst, self.policy.per_second);
         if state.pending >= self.policy.max_pending {
             return Err(GuestRejection::QueueFull);
         }
-        if state.bucket.tokens < TOKEN {
+        if !state.bucket.take() {
             return Err(GuestRejection::RateLimited);
         }
-        state.bucket.tokens -= TOKEN;
         Ok(())
+    }
+
+    /// An admitted message the platform could not hand on after all (its
+    /// text turned out over the cap or malformed once read): releases its
+    /// place in the pending queue, counted as dropped.
+    pub fn cancel(&self) {
+        let mut state = self.state();
+        state.pending = state.pending.saturating_sub(1);
+        state.counts.dropped += 1;
+    }
+
+    /// The current document `generation` started (or loaded, where the
+    /// platform sees no start), at `now`: whether to hand its `Load` on now,
+    /// later ([`flush_load`](Self::flush_load) after the delay) or not at
+    /// all (a `Load` already waits and will report it). Call it after
+    /// [`navigate`](Self::navigate) or [`begin`](Self::begin).
+    pub fn admit_load(&self, now: Duration, generation: GuestGeneration) -> GuestLoad {
+        let mut state = self.state();
+        if !state.open || generation.0 == 0 || generation.0 != state.generation {
+            return GuestLoad::Nothing;
+        }
+        state.load_owed = true;
+        self.owed_load(&mut state, now)
+    }
+
+    /// Hands on an owed `Load` once the load bucket allows it (the platform
+    /// calls it when [`GuestLoad::Later`] said to).
+    pub fn flush_load(&self, now: Duration) -> GuestLoad {
+        let mut state = self.state();
+        self.owed_load(&mut state, now)
+    }
+
+    fn owed_load(&self, state: &mut State, now: Duration) -> GuestLoad {
+        if !state.open || !state.load_owed {
+            return GuestLoad::Nothing;
+        }
+        if state.load_waiting {
+            // The waiting one reports the document current when handled.
+            state.load_owed = false;
+            return GuestLoad::Nothing;
+        }
+        state
+            .loads
+            .refill(now, self.policy.burst, self.policy.per_second);
+        if !state.loads.take() {
+            return state
+                .loads
+                .wait(self.policy.per_second)
+                .map_or(GuestLoad::Nothing, GuestLoad::Later);
+        }
+        state.load_owed = false;
+        state.load_waiting = true;
+        state.counts.loads += 1;
+        GuestLoad::Emit(wire::load(GuestGeneration(state.generation)))
+    }
+
+    /// The core hands the waiting `Load` to the app: the document current
+    /// now, if the guest is open.
+    pub fn deliver_load(&self) -> Option<GuestGeneration> {
+        let mut state = self.state();
+        state.load_waiting = false;
+        state.load_owed = false;
+        (state.open && state.generation != 0).then_some(GuestGeneration(state.generation))
     }
 
     /// [`admit`](Self::admit) for a message the relay forwarded, and the
@@ -503,17 +701,11 @@ impl GuestChannel {
         generation: GuestGeneration,
         data: String,
         focused: bool,
-        activated: bool,
+        activated: Option<bool>,
         channel: GuestChannelKind,
     ) -> Result<crate::EventPayload, GuestRejection> {
         self.admit(now, generation, data.len())?;
-        Ok(wire::message(
-            generation,
-            data,
-            focused,
-            focused && activated,
-            channel,
-        ))
+        Ok(wire::message(generation, data, focused, activated, channel))
     }
 
     /// The core hands an admitted message of `generation` to the app:
@@ -583,20 +775,22 @@ pub mod wire {
         ])
     }
 
-    /// An admitted message.
+    /// An admitted message. Activation counts only with the focus; `None`:
+    /// the platform cannot measure it.
     pub fn message(
         g: GuestGeneration,
         data: String,
         focused: bool,
-        activated: bool,
+        activated: Option<bool>,
         channel: GuestChannelKind,
     ) -> EventPayload {
+        let activated = activated.map_or(PayloadValue::Null, |a| PayloadValue::Bool(focused && a));
         EventPayload::Map(vec![
             ("guest", PayloadValue::Str("message".into())),
             ("generation", generation(g)),
             ("data", PayloadValue::Str(data)),
             ("focused", PayloadValue::Bool(focused)),
-            ("activated", PayloadValue::Bool(activated)),
+            ("activated", activated),
             ("channel", PayloadValue::Str(channel.as_str().into())),
         ])
     }
@@ -634,6 +828,14 @@ pub mod wire {
         matches!(field(p, key), Some(PayloadValue::Bool(true)))
     }
 
+    /// A message's activation: `None` where the platform cannot measure it.
+    pub(crate) fn activation_field(p: &EventPayload) -> Option<bool> {
+        match field(p, "activated")? {
+            PayloadValue::Bool(a) => Some(*a && bool_field(p, "focused")),
+            _ => None,
+        }
+    }
+
     pub(crate) fn generation_field(p: &EventPayload) -> Option<GuestGeneration> {
         match field(p, "generation")? {
             PayloadValue::Number(n) if *n >= 1.0 && n.fract() == 0.0 && *n < 9.0e15 => {
@@ -656,7 +858,7 @@ pub mod wire {
 
 /// NSH's relay: the trusted script of a guest's outer document, which the
 /// web and Linux backends run (`guest_relay.js`). It defines
-/// `nshGuestRelay(config, host)`.
+/// `nshGuestRelay(frame, config, host)`.
 pub const RELAY_SCRIPT: &str = include_str!("guest_relay.js");
 
 /// Whether `url` is a document URL a guest may load: absolute `http:` or
