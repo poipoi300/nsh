@@ -991,18 +991,27 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   one, ever (`claimGuestCredentials`, page-wide across players). The relay takes messages only from the `MessagePort`
   it gives each guest document at its load (`"nsh-guest-port"`, posted before any host work): window messages name no
   document (a document that never finishes loading would speak for the one before), so the web takes none. A port
-  opens only once its document's first message is `{ nshGuestHello: nonce }`, the nonce the relay put in the URL's
-  fragment (`#nsh-guest=`): under Site Isolation the post can reach a document that replaced the loaded one, and the
-  nonce is the only thing that ties a port to the guest. Until then replies wait (16 at most); another first message,
+  opens only once its document's first message is `{ nshGuestHello: nonce }` with the nonce that port was issued
+  for: under Site Isolation the post can reach a document that replaced the loaded one, and the nonce is the only
+  thing that ties a port to the guest. Each nonce opens one port, the next loaded document's: the first rides first
+  in the URL's fragment (`#nsh-guest=<nonce>`, then `&` and the URL's own fragment less any `nsh-guest` parameter),
+  each later one is the first message on a port that opened (`{ nshGuestNonce }`), for that document to hand to the
+  next. A nonce is spent once a later document loads, so one left in a URL (reloaded, gone back to, carried by
+  `location.pathname = …`) opens nothing. What the web cannot close is left to the guest, as the core's module doc
+  says: it scrubs the nonce from its URL at the top of its first script (`history.replaceState`), and its URL answers
+  200 itself (a redirect keeps the fragment). Until a hello replies wait (16 at most); another first message,
   or the next load, closes the port. Load reports to the engine are paced in the relay (the policy's burst and rate,
-  at least 1 each; one timer for a held-back one), so a self-navigation flood costs the host a closed port and a new
-  `MessageChannel` per load and nothing more. It numbers documents as they load,
+  at least 1 each; one timer for a held-back one), and a document's messages wait for its report (dropped until it
+  is due), so a self-navigation flood costs the host a closed port and a new `MessageChannel` per load and nothing
+  more. It numbers documents as they load,
   measures focus (`document.activeElement` is the frame) but no activation (the page's is the app's too), takes a
   token before it serializes or measures a message, caps its size, and hands its bytes to `nsh_guest_message`, where
   the core's ingress gate runs on its length before it is read (invalid UTF-8 is dropped) or queued
   (`src/guest.rs`). Loads go through the channel's load bucket; a held-back one is handed on from `pump`. Replies
   (`GuestPost`) go only to the port of the document they name. `guest-browser.test.mjs` checks this in headless
-  Chromium over the DevTools protocol (real clicks and keys, cookies per request).
+  Chromium over the DevTools protocol (real clicks and keys, cookies per request, Site Isolation port races with a
+  busy host, cross-site via `--host-resolver-rules`); `guest-relay.test.mjs` checks the relay's pacing and the URL it
+  loads on a fake frame and clock.
 - **Web views** are `<iframe>`s. HTML loads as `srcdoc` in a sandbox without `allow-same-origin` (an origin of its
   own: it cannot reach the player's page), after a bridge script (`webBridge`): the first message from the player
   carrying a random token hands it a `MessageChannel` port, over which `window.nsh.postMessage` reaches

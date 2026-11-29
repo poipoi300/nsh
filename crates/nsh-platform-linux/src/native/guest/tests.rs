@@ -1,10 +1,12 @@
 //! The guest boundary's pure parts: navigation classes, and the relay's
 //! messages read from real JavaScriptCore values.
 
-use nsh_core::guest::GuestGeneration;
+use std::sync::Arc;
+
+use nsh_core::guest::{GuestChannel, GuestChannelKind, GuestConfig, GuestOptions};
 use webkit6::javascriptcore;
 
-use super::{Envelope, Malformed, Navigation, classify, read_envelope};
+use super::{Envelope, Malformed, Navigation, classify, document_script, read_envelope};
 
 fn any(_: &str) -> bool {
     true
@@ -70,7 +72,8 @@ fn messages_are_read_field_by_field() {
     );
     assert_eq!(read("({t: 'blank'})"), Ok(Envelope::Blank));
     match read("({t: 'msg', id: 'ID', d: '{\"a\":1}', f: true, a: true, c: 'port'})") {
-        Ok(Envelope::Port {
+        Ok(Envelope::Message {
+            channel: GuestChannelKind::Port,
             id,
             text,
             focused: true,
@@ -82,22 +85,24 @@ fn messages_are_read_field_by_field() {
         }
         other => panic!("{other:?}"),
     }
-    match read("({t: 'msg', g: 2, d: 'x', f: false, a: true, c: 'window'})") {
-        Ok(Envelope::Window {
-            generation,
+    // A window message names the document that offered its port last.
+    match read("({t: 'msg', id: 'ID', d: 'x', f: false, a: true, c: 'window'})") {
+        Ok(Envelope::Message {
+            channel: GuestChannelKind::Window,
+            id,
             text,
             focused: false,
             activated: true,
         }) => {
-            assert_eq!(generation, GuestGeneration::from_raw(2));
+            assert_eq!(id, ID);
             assert_eq!(text.read().as_deref(), Some("x"));
         }
         other => panic!("{other:?}"),
     }
     // Truthy non-booleans are not flags.
     assert!(matches!(
-        read("({t: 'msg', g: 1, d: 'x', f: 1, a: 'yes', c: 'window'})"),
-        Ok(Envelope::Window {
+        read("({t: 'msg', id: 'ID', d: 'x', f: 1, a: 'yes', c: 'window'})"),
+        Ok(Envelope::Message {
             focused: false,
             activated: false,
             ..
@@ -107,16 +112,14 @@ fn messages_are_read_field_by_field() {
         "'a string'",
         "({t: 'doc', id: 'short'})",
         "({t: 'doc', id: 'ID'.toUpperCase()})",
-        "({t: 'msg', g: 0, d: 'x', c: 'window'})",
-        "({t: 'msg', g: 1.5, d: 'x', c: 'window'})",
-        "({t: 'msg', g: '1', d: 'x', c: 'window'})",
-        "({t: 'msg', g: 1, d: {}, c: 'window'})",
-        // A port message names its document by id, a window one by
-        // generation: never the other way, never both.
+        "({t: 'msg', id: 'ID', d: {}, c: 'window'})",
+        "({t: 'msg', id: 'short', d: 'x', c: 'window'})",
+        // Every message names its document by id, never by a generation
+        // (which the page's world could race).
         "({t: 'msg', g: 1, d: 'x', c: 'port'})",
-        "({t: 'msg', id: 'ID', d: 'x', c: 'window'})",
-        "({t: 'msg', id: 'ID', g: 1, d: 'x', c: 'port'})",
-        "({t: 'msg', g: 1, d: 'x', c: 'other'})",
+        "({t: 'msg', g: 1, d: 'x', c: 'window'})",
+        "({t: 'msg', id: 'ID', g: 1, d: 'x', c: 'window'})",
+        "({t: 'msg', id: 'ID', d: 'x', c: 'other'})",
         "({t: 'other', g: 1})",
         "({g: 1})",
     ] {
@@ -126,16 +129,16 @@ fn messages_are_read_field_by_field() {
 
 #[test]
 fn oversized_text_is_refused_from_its_length_before_it_is_copied() {
-    let read = |script: &str| read_envelope(&value(script), 16);
-    assert!(read("({t: 'msg', g: 1, d: 'x'.repeat(16), c: 'window'})").is_ok());
+    let read = |script: &str| read_envelope(&value(&script.replace("ID", ID)), 16);
+    assert!(read("({t: 'msg', id: 'ID', d: 'x'.repeat(16), c: 'window'})").is_ok());
     assert_eq!(
-        read("({t: 'msg', g: 1, d: 'x'.repeat(17), c: 'window'})"),
+        read("({t: 'msg', id: 'ID', d: 'x'.repeat(17), c: 'window'})"),
         Err(Malformed::TooLarge)
     );
     // Within the UTF-16 length but over in UTF-8 bytes: the host checks
     // the copy's bytes once the gate admitted it.
-    match read("({t: 'msg', g: 1, d: '\u{e9}'.repeat(16), c: 'window'})") {
-        Ok(Envelope::Window { text, .. }) => {
+    match read("({t: 'msg', id: 'ID', d: '\u{e9}'.repeat(16), c: 'window'})") {
+        Ok(Envelope::Message { text, .. }) => {
             assert_eq!(text.units, 16);
             assert_eq!(text.read().map(|t| t.len()), Some(32));
         }
@@ -145,12 +148,80 @@ fn oversized_text_is_refused_from_its_length_before_it_is_copied() {
 
 #[test]
 fn text_with_lone_surrogates_is_never_read_as_other_text() {
-    let script = "({t: 'msg', g: 1, d: 'a\\uD800b', c: 'window'})";
-    match read_envelope(&value(script), 16) {
-        Ok(Envelope::Window { text, .. }) => {
+    let script = format!("({{t: 'msg', id: '{ID}', d: 'a\\uD800b', c: 'window'}})");
+    match read_envelope(&value(&script), 16) {
+        Ok(Envelope::Message { text, .. }) => {
             assert_eq!(text.units, 3);
             assert_eq!(text.read(), None);
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// NSH's document script, run in a bare JavaScriptCore context on stubs of
+/// the guest's window (a child of the outer document), a port pair that
+/// delivers at once and a clock the test moves (`clock`); what it posts to
+/// the host lands in `posted`.
+fn document_context(burst: u32, per_second: u32) -> javascriptcore::Context {
+    let mut options = GuestOptions::default();
+    options.ingress.burst = burst;
+    options.ingress.per_second = per_second;
+    let config = GuestConfig {
+        url: "https://guest.example/".into(),
+        channel: Arc::new(GuestChannel::new(options.ingress.clone())),
+        options,
+    };
+    let context = javascriptcore::Context::new();
+    let stubs = r#"
+var clock = 1000, posted = [], guestPort = null;
+var performance = { now: () => clock };
+var crypto = { getRandomValues: (a) => a };
+class TextEncoder { encode(t) { return { length: t.length }; } }
+class Document { hasFocus() { return false; } }
+class Navigator {}
+var UserActivation = undefined;
+class Port { postMessage(data) { this.other.onmessage && this.other.onmessage({ data }); } }
+class MessageChannel { constructor() { this.port1 = new Port(); this.port2 = new Port(); this.port1.other = this.port2; this.port2.other = this.port1; } }
+var document = new Document(), navigator = new Navigator();
+var location = { protocol: "https:" };
+var top = { postMessage() {} };
+var parent = top;
+var window = {
+  top, parent,
+  webkit: { messageHandlers: { nshGuest: { postMessage: (m) => posted.push(m) } } },
+  listeners: [],
+  addEventListener(type, f) { this.listeners.push(f); },
+  removeEventListener() {},
+  postMessage(_m, _o, ports) { guestPort = ports[0]; },
+};
+"#;
+    context.evaluate(stubs).expect("stubs");
+    context
+        .evaluate(&document_script(&config))
+        .expect("the document script");
+    // The real load hands the page its port.
+    context
+        .evaluate("window.listeners[0]({ isTrusted: true }); guestPort !== null")
+        .expect("load");
+    context
+}
+
+#[test]
+fn a_clock_that_goes_back_credits_the_document_script_nothing() {
+    // R3-LOW-3: the burst spent, the clock goes back a second and forward
+    // to where it was: no time passed, so no token is due.
+    let context = document_context(2, 1);
+    let sent = context
+        .evaluate(
+            r#"
+const send = (d) => guestPort.postMessage(d);
+send("one"); send("two");
+clock = 0; send("back");
+clock = 1000; send("again");
+clock = 2000; send("later");
+posted.filter((m) => m.t === "msg").map((m) => m.d).join(",")
+"#,
+        )
+        .expect("messages");
+    assert_eq!(sent.to_str().to_string(), "one,two,later");
 }

@@ -16,33 +16,52 @@
 //!   from the document's own window on WebKitGTK (NSH's script in the
 //!   guest's isolated world). A page takes the first such message whose
 //!   `source` is `parent` or `window`, and posts `{ nshGuestHello: nonce }`
-//!   on it first, `nonce` being the `nsh-guest` parameter of its URL's
-//!   fragment (`new URLSearchParams(location.hash.slice(1)).get("nsh-guest")`).
-//!   On the web NSH loads the guest's URL with `#nsh-guest=<nonce>` (or
-//!   `&nsh-guest=<nonce>` after a fragment of its own), and a port opens
-//!   only once the document holding it said hello with that nonce: the web
-//!   cannot tell which document of a frame a post reaches (one that
-//!   replaced the loaded document in between gets it), so the nonce is
-//!   what ties a port to the guest. Until then nothing it sends is taken
-//!   and the app's replies wait (a few); any other first message closes
-//!   the port. A document the guest navigates to gets a port of its own
-//!   but opens it only if the guest handed it the nonce (keeping the
-//!   fragment). WebKitGTK gives no nonce and needs no hello (NSH's script
-//!   in each document tells documents apart), and drops one sent anyway.
+//!   on it first. On WebKitGTK no nonce is given and none is needed (NSH's
+//!   script in each document tells documents apart); a hello sent anyway
+//!   is dropped. On the web the web cannot tell which document of a frame
+//!   a post reaches (one that replaced the loaded document in between gets
+//!   it), so a port opens only once the document holding it said hello
+//!   with the nonce that port was issued for:
+//!   - Each nonce opens one port, the next loaded document's. The first is
+//!     in the fragment of the URL NSH loads: `#nsh-guest=<nonce>`, then `&`
+//!     and the URL's own fragment without any `nsh-guest` parameter. Each
+//!     later one is the first message on a port that opened,
+//!     `{ nshGuestNonce: next }` (NSH's, not the app's), known only to the
+//!     document holding that port: it hands `next` on (`#nsh-guest=<next>`) to a document it
+//!     navigates to. A nonce is spent once a later document loaded, used
+//!     or not: one left in a URL (reloaded, gone back to, or carried on by
+//!     a navigation that keeps the fragment) opens nothing.
+//!   - A guest reads and **scrubs** the nonce at once, at the top of its
+//!     first script, so that no navigation before its hello carries it on
+//!     (`location.pathname = …` and `location.search = …` keep the
+//!     fragment, and the document they load could get the port meant for
+//!     this one):
+//!     ```js
+//!     const [first, ...own] = location.hash.slice(1).split("&");
+//!     const nonce = first.startsWith("nsh-guest=") ? first.slice(10) : null;
+//!     if (nonce !== null) history.replaceState(history.state, "",
+//!       location.pathname + location.search + (own.length ? "#" + own.join("&") : ""));
+//!     ```
+//!   - The guest's URL answers the document itself (200): an HTTP redirect
+//!     keeps the fragment, so its target would hold the nonce. Within its
+//!     own origin, the document's navigation timing entry keeps the URL as
+//!     loaded.
+//!
+//!   Until its hello nothing a document sends is taken and the app's
+//!   replies wait (a few); any other first message closes the port.
 //!   Messages a page posts on its open port reach the app with that
 //!   document's generation, and the app's replies ([`GuestRef::post`]) go
 //!   only to that port. A port belongs to one document: a reply can never
 //!   reach the document that replaced it.
 //! - **Window** (WebKitGTK only): `parent.postMessage(json, "*")`. Accepted
-//!   from the guest's window only, stamped with the generation current when
-//!   the relay received it ([`GuestChannelKind::Window`]): a message sent
-//!   just before a navigation can be attributed to the next document.
-//!   WebKitGTK numbers a document before any script of it runs, so a
-//!   document never speaks for the one before it. The web takes no window
-//!   messages: there a document is numbered only once it loaded, and every
-//!   document of the frame shares one window, so one that never finishes
-//!   loading could speak for its predecessor. Replies go to the document
-//!   port only.
+//!   from the guest's window only ([`GuestChannelKind::Window`]), with the
+//!   generation of the document that sent it: NSH's script in each document
+//!   announces it to the relay before any script of the page runs, and a
+//!   message is taken only while its document is current. The web takes no
+//!   window messages: there every document of the frame shares one window
+//!   and nothing of NSH's runs in the guest's documents, so one that never
+//!   finishes loading could speak for its predecessor. Replies go to the
+//!   document port only.
 //!
 //! Every message carries a [`GuestGeneration`] NSH issues per guest
 //! document and the focus NSH measured when it received it; WebKitGTK also
@@ -67,7 +86,8 @@
 //! NSH's scripts take a token before they serialize or measure a message.
 //! `Load` events have a bucket of their own and at most one waits for the
 //! app ([`GuestChannel::admit_load`]): a flood of documents is paced, and
-//! the latest document is always reported, perhaps later.
+//! the latest document is always reported, perhaps later. A held-back
+//! `Load` can follow messages of its document.
 //!
 //! Credentials: a guest never sees the app's cookies or storage. On
 //! WebKitGTK each guest has an ephemeral session that keeps none; on the
@@ -213,12 +233,15 @@ pub struct GuestCapabilities {
     /// Chromium keeps per page ([`GuestOptions::shared_credentials`]).
     pub separate_credentials: bool,
     /// A generation names exactly one document (WebKitGTK: NSH's script in
-    /// each document numbers it). On the web a port's generation names the
-    /// document that proved it knows the guest's nonce (the
-    /// `#nsh-guest=` fragment of the URL NSH loaded): that document, or one
-    /// the guest handed the nonce to. The web cannot tell which document of
-    /// a frame received a port, so a document without the nonce never gets
-    /// a working port there.
+    /// each document numbers it, for port and window messages). On the web
+    /// a port's generation names the document that proved it knows that
+    /// port's nonce: the first loaded document, from the fragment of the
+    /// URL NSH loaded, or one a document with an open port handed the next
+    /// nonce to. The web cannot tell which document of a frame received a
+    /// port, so it relies on the guest: it must scrub the nonce from its
+    /// URL before it navigates, and its URL must answer without a redirect
+    /// (see the module doc). A document without a live nonce never gets a
+    /// working port there.
     pub exact_documents: bool,
 }
 
@@ -288,9 +311,10 @@ pub enum GuestChannelKind {
     /// The document's own port: its generation is exact.
     Port,
     /// `parent.postMessage` from the guest's window (WebKitGTK only): its
-    /// generation is the one current when the relay received it. The web
-    /// takes no window messages: there the relay cannot tell which document
-    /// of the frame sent one.
+    /// generation is its document's (NSH's script announces each document
+    /// to the relay before any script of the page runs). The web takes no
+    /// window messages: there the relay cannot tell which document of the
+    /// frame sent one.
     Window,
 }
 
@@ -502,7 +526,12 @@ struct State {
 impl Bucket {
     /// Refills for the time since the last refill, at `per_second` up to
     /// `burst` messages. A clock that goes backwards does not refill (and
-    /// does not move the reference back).
+    /// does not move the reference back). A full bucket keeps nothing more:
+    /// this is the usual token bucket, which admits exactly what the
+    /// generic cell rate algorithm does (never more than the burst and
+    /// the rate allow). A sender that checks less often than the rate
+    /// loses what overflows a small burst: at a burst of 1 and 999 a
+    /// second, one message a millisecond gets 500 a second through.
     fn refill(&mut self, now: Duration, burst: u32, per_second: u32) {
         let capacity = u64::from(burst) * TOKEN;
         let Some(last) = self.last else {
@@ -539,7 +568,9 @@ impl Bucket {
     }
 
     /// How long until a token is there at `per_second` (none: never),
-    /// counted from the reference (at most a millisecond early).
+    /// counted from the reference. The reference is less than a
+    /// millisecond behind the clock, so a wait counted from the clock is
+    /// never early, and at most a millisecond late.
     fn wait(&self, per_second: u32) -> Option<Duration> {
         let missing = TOKEN.saturating_sub(self.tokens);
         (per_second > 0)

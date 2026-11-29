@@ -29,8 +29,11 @@
 //!   its own window once it loaded) and posts the page's port messages to
 //!   the host with that id, with the focus and transient activation of the
 //!   guest's own document. It hands the relay a reply port tagged with the
-//!   id; the host names the current id to the relay, which binds replies to
-//!   that port only. A message or reply of a document that was replaced
+//!   id, before any script of the page runs; the host names the current id
+//!   to the relay, which binds replies to that port only. The relay stamps
+//!   the guest window's messages with the id of the document that offered
+//!   its port last (so the document that sent them, whatever the host has
+//!   bound yet), and the host takes them only while that id is current. A message or reply of a document that was replaced
 //!   carries an id or generation that is no longer current and is dropped;
 //!   a reply can never reach the replacing document (its port belongs to
 //!   the old one). An `about:` document gets no port, but is a new
@@ -173,17 +176,13 @@ pub(super) enum Envelope {
     Document(String),
     /// `{ t: "blank" }`: an `about:` document started (it gets no port).
     Blank,
-    /// `{ t: "msg", id, d, f, a, c: "port" }`: from its document port.
-    Port {
+    /// `{ t: "msg", id, d, f, a, c }`: from the port of document `id`
+    /// (`c: "port"`), or from the guest's window through the relay while
+    /// document `id` was the one that offered its port last
+    /// (`c: "window"`).
+    Message {
+        channel: GuestChannelKind,
         id: String,
-        text: Text,
-        focused: bool,
-        activated: bool,
-    },
-    /// `{ t: "msg", g, d, f, a, c: "window" }`: from the guest's window,
-    /// through the relay.
-    Window {
-        generation: GuestGeneration,
         text: Text,
         focused: bool,
         activated: bool,
@@ -216,15 +215,6 @@ fn document_id(value: &javascriptcore::Value) -> Option<String> {
     })
 }
 
-fn generation(value: &javascriptcore::Value) -> Option<GuestGeneration> {
-    let g = value.object_get_property("g")?;
-    if !g.is_number() {
-        return None;
-    }
-    let n = g.to_double();
-    (n >= 1.0 && n.fract() == 0.0 && n < 9.0e15).then(|| GuestGeneration::from_raw(n as u64))
-}
-
 /// Reads `value`. A message's text is not copied: its UTF-16 length is
 /// checked against `max_bytes` (a UTF-8 encoding is never shorter than the
 /// UTF-16 one), and the copy waits for the core's gate ([`Text::read`]).
@@ -245,13 +235,13 @@ pub(super) fn read_envelope(
             let channel = string(value, "c")
                 .and_then(|c| GuestChannelKind::parse(&c))
                 .ok_or(Malformed::Shape)?;
-            // Where it came from decides how it names its document.
-            let id = document_id(value);
-            let g = generation(value);
-            match (channel, &id, g) {
-                (GuestChannelKind::Port, Some(_), None)
-                | (GuestChannelKind::Window, None, Some(_)) => {}
-                _ => return Err(Malformed::Shape),
+            // Either way a message names its document by id.
+            let id = document_id(value).ok_or(Malformed::Shape)?;
+            if value
+                .object_get_property("g")
+                .is_some_and(|g| !g.is_undefined())
+            {
+                return Err(Malformed::Shape);
             }
             let data = value
                 .object_get_property("d")
@@ -276,20 +266,12 @@ pub(super) fn read_envelope(
                 units: length as usize,
             };
             let (focused, activated) = (flag("f"), flag("a"));
-            Ok(match (id, g) {
-                (Some(id), _) => Envelope::Port {
-                    id,
-                    text,
-                    focused,
-                    activated,
-                },
-                (None, Some(generation)) => Envelope::Window {
-                    generation,
-                    text,
-                    focused,
-                    activated,
-                },
-                (None, None) => return Err(Malformed::Shape),
+            Ok(Envelope::Message {
+                channel,
+                id,
+                text,
+                focused,
+                activated,
             })
         }
         _ => Err(Malformed::Shape),
@@ -339,9 +321,12 @@ fn document_script(config: &GuestConfig) -> String {
       if (d !== null && typeof d === "object" && Object.prototype.hasOwnProperty.call(d, "nshGuestHello")) return;
     }}
     // A token first: nothing else is done with a message past the rate.
+    // (A clock that goes back credits nothing and keeps `last`.)
     const at = now();
-    credit = Math.min(burst, credit + (Math.max(0, at - last) * rate) / 1000);
-    last = at;
+    if (at > last) {{
+      credit = Math.min(burst, credit + ((at - last) * rate) / 1000);
+      last = at;
+    }}
     if (credit < 1) return;
     credit -= 1;
     let text = event.data;
@@ -472,35 +457,16 @@ impl Shared {
                     self.start(web, None, listening);
                 }
             }
-            Ok(Envelope::Port {
+            Ok(Envelope::Message {
+                channel,
                 id,
                 text,
                 focused,
                 activated,
             }) if listening => {
                 if let Some(generation) = self.current(&id) {
-                    self.admit(
-                        generation,
-                        &text,
-                        focused,
-                        activated,
-                        GuestChannelKind::Port,
-                    );
+                    self.admit(generation, &text, focused, activated, channel);
                 }
-            }
-            Ok(Envelope::Window {
-                generation,
-                text,
-                focused,
-                activated,
-            }) if listening => {
-                self.admit(
-                    generation,
-                    &text,
-                    focused,
-                    activated,
-                    GuestChannelKind::Window,
-                );
             }
             _ => {}
         }
@@ -511,7 +477,9 @@ impl Shared {
     /// to the app as the load bucket allows. This is all a document's start
     /// costs: the relay is told (it closes the old document's reply port and
     /// binds this one's) only as a `Load` is handed on or a reply goes out,
-    /// so a flood of documents asks nothing of the web process.
+    /// so a flood of documents asks nothing of the web process. Messages do
+    /// not wait for it: port and window messages alike name their document
+    /// by id.
     fn start(self: &Rc<Self>, web: &WebView, id: Option<String>, listening: bool) {
         let Some(generation) = self.channel.navigate() else {
             return;

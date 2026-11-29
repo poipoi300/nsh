@@ -509,3 +509,77 @@ fn the_first_document_is_generation_one() {
     assert!(first.is_first());
     assert!(!channel.navigate().unwrap().is_first());
 }
+
+/// The generic cell rate algorithm (virtual scheduling) on whole-millisecond
+/// arrivals, in exact integers: a tick is 1 / `per_second` ms, so a message
+/// is 1000 ticks apart and the burst tolerates `(burst - 1) * 1000`.
+fn gcra(arrivals: &[u64], burst: u64, per_second: u64) -> Vec<bool> {
+    let mut theoretical = arrivals[0] * per_second;
+    arrivals
+        .iter()
+        .map(|&at| {
+            let at = at * per_second;
+            if theoretical > at + (burst - 1) * 1000 {
+                return false;
+            }
+            theoretical = theoretical.max(at) + 1000;
+            true
+        })
+        .collect()
+}
+
+#[test]
+fn the_bucket_admits_exactly_what_the_cell_rate_algorithm_does() {
+    // R3-LOW-3: a full bucket keeps nothing more (what overflows a small
+    // burst is lost), as in the reference: never more than it allows.
+    let mut seed = 0x2545_f491_u64;
+    let mut gap = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % 8
+    };
+    let random: Vec<u64> = (0..3000)
+        .scan(0, |at, _| {
+            *at += gap();
+            Some(*at)
+        })
+        .collect();
+    let every = |step: u64| (0..2000 / step).map(|i| i * step).collect::<Vec<u64>>();
+    for burst in [1u32, 2, 5] {
+        for per_second in [1u32, 60, 600, 999] {
+            for arrivals in [every(1), every(3), random.clone()] {
+                let channel = GuestChannel::new(GuestIngressPolicy {
+                    burst,
+                    per_second,
+                    max_pending: usize::MAX,
+                    ..GuestIngressPolicy::default()
+                });
+                let g = channel.navigate().unwrap();
+                let admitted: Vec<bool> = arrivals
+                    .iter()
+                    .map(|&at| channel.admit(ms(at), g, 1).is_ok())
+                    .collect();
+                assert_eq!(
+                    admitted,
+                    gcra(&arrivals, u64::from(burst), u64::from(per_second)),
+                    "burst {burst}, {per_second}/s"
+                );
+            }
+        }
+    }
+    // The reviewer's case: one message a millisecond at a burst of 1 and
+    // 999 a second gets 500 a second through (in 1 s: the first, then one
+    // every 2 ms).
+    let channel = GuestChannel::new(GuestIngressPolicy {
+        burst: 1,
+        per_second: 999,
+        max_pending: usize::MAX,
+        ..GuestIngressPolicy::default()
+    });
+    let g = channel.navigate().unwrap();
+    let admitted = (0..1000)
+        .filter(|&at| channel.admit(ms(at), g, 1).is_ok())
+        .count();
+    assert_eq!(admitted, 500);
+}

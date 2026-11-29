@@ -172,10 +172,10 @@ addEventListener("message", (e) => {
 });
 </script>"#;
 
-/// R2-MEDIUM-1/2: a continuous document.open loop for 4.5 s, driven by a
-/// MessageChannel (no network). It starts 2.5 s after the guest loaded, once
-/// the other guests' exchanges are done (it keeps the host's main thread
-/// busy).
+/// R2-MEDIUM-1/2: a continuous document.open loop until 7 s, driven by a
+/// MessageChannel (no network). It starts 300 ms after the guest loaded,
+/// while the other guests still exchange their first messages (it keeps
+/// the host's main thread busy: their counts stay exact all the same).
 const CONTINUOUS_FLOOD: &str = r#"<!doctype html><meta charset="utf-8"><title>continuous</title>
 <script>
 const t0 = performance.now();
@@ -188,7 +188,7 @@ ch.port1.onmessage = () => {
   document.close();
   ch.port2.postMessage(0);
 };
-setTimeout(() => ch.port2.postMessage(0), 2500);
+setTimeout(() => ch.port2.postMessage(0), 300);
 </script>"#;
 
 /// R2-LOW-2: a page that fires its own `load` while the real one hangs.
@@ -216,6 +216,26 @@ addEventListener("message", (e) => {
   if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
   e.ports[0].postMessage({ nshGuestHello: new URLSearchParams(location.hash.slice(1)).get("nsh-guest") });
   e.ports[0].postMessage({ kind: "after-hello" });
+});
+</script>"#;
+
+/// R3-MEDIUM-1: documents 1 and 2 replace themselves as they load (`n`, or
+/// 1); document 3 sends window messages as its port arrives, 500 ms and
+/// 1.5 s later, and a port message at 500 ms. COAL's app takes 150 ms over
+/// each Load (the next ones are coalesced); RL's guest paces Loads at a
+/// burst of 2 and 1 a second.
+const CHAIN: &str = r#"<!doctype html><meta charset="utf-8"><title>chain</title>
+<script>
+const name = location.pathname.slice(1);
+const n = Number(new URLSearchParams(location.search).get("n")) || 1;
+if (n < 3) addEventListener("load", () => location.replace("/" + name + "?n=" + (n + 1)));
+else addEventListener("message", (e) => {
+  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
+  const port = e.ports[0];
+  const say = (kind) => parent.postMessage(JSON.stringify({ kind }), "*");
+  say(name + "3-window-0");
+  setTimeout(() => { port.postMessage({ kind: name + "3-port-500" }); say(name + "3-window-500"); }, 500);
+  setTimeout(() => say(name + "3-window-1500"), 1500);
 });
 </script>"#;
 
@@ -265,6 +285,7 @@ fn serve() -> String {
                     "/synthetic" => SYNTHETIC_LOAD,
                     "/stopped" => STOPPED_LOAD,
                     "/hello" => HELLO,
+                    "/coal" | "/rl" => CHAIN,
                     // Never answers (the stream stays open until the test ends).
                     "/hang" => {
                         std::thread::sleep(Duration::from_secs(60));
@@ -449,6 +470,24 @@ fn GuestApp() -> impl IntoElement {
             log(format!("G load {} at {at}", generation.get()));
         }
     };
+    // R3-MEDIUM-1: the app is slow over COAL's Loads.
+    let chain = |name: &'static str, slow: bool| {
+        move |event: &GuestEvent| match event {
+            GuestEvent::Load { generation } => {
+                log(format!("{name} load {}", generation.get()));
+                if slow {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            GuestEvent::Message(m) => log(format!(
+                "{name} message g={} channel={:?} data={}",
+                m.generation.get(),
+                m.channel,
+                m.data
+            )),
+            _ => {}
+        }
+    };
     // The guests whose messages are only logged.
     let logged = |name: &'static str| {
         move |event: &GuestEvent| {
@@ -547,6 +586,24 @@ fn GuestApp() -> impl IntoElement {
                 .child(
                     sandboxed_guest(format!("{base}/hello"), titled("Hello"))
                         .on_event(logged("H"))
+                        .w(px(220.0))
+                        .h_full(),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .h(px(40.0))
+                .child(
+                    sandboxed_guest(format!("{base}/coal"), titled("Coalesced"))
+                        .on_event(chain("COAL", true))
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/rl"), paced("Paced loads", 2, 1, 16))
+                        .on_event(chain("RL", false))
                         .w(px(220.0))
                         .h_full(),
                 ),
@@ -775,7 +832,7 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
     let g_state = state("G").and_then(|(_, g, _)| g).map(|g| g.get());
     let binds: Option<u64> =
         find("relay binds ").and_then(|l| l["relay binds ".len()..].parse().ok());
-    // The flood runs from about 2.5 s after G's first document to 7 s.
+    // The flood runs from about 300 ms after G's first document to 7 s.
     let flooding: Vec<_> = g_loads.iter().filter(|(g, _)| *g > 1).collect();
     let widest = flooding
         .windows(2)
@@ -812,6 +869,48 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(" | "),
+        ),
+    ]);
+    let chain = |name: &str, kinds: &[&str]| {
+        let lines: Vec<_> = log
+            .iter()
+            .filter(|l| l.starts_with(&format!("{name} ")))
+            .cloned()
+            .collect();
+        let ok = kinds.iter().all(|kind| {
+            let channel = if kind.contains("-port-") {
+                "Port"
+            } else {
+                "Window"
+            };
+            lines.iter().any(|l| {
+                l.contains(&format!("g=3 channel={channel} "))
+                    && l.contains(&format!(r#""kind":"{kind}""#))
+            })
+        });
+        (ok, lines.join(" | "))
+    };
+    let (coal, coal_log) = chain(
+        "COAL",
+        &[
+            "coal3-window-0",
+            "coal3-port-500",
+            "coal3-window-500",
+            "coal3-window-1500",
+        ],
+    );
+    // Burst 2 at 1/s: of the four, the first and the last are always due.
+    let (rl, rl_log) = chain("RL", &["rl3-window-0", "rl3-window-1500"]);
+    checks.extend([
+        (
+            "after a coalesced Load the window channel names the latest document",
+            coal,
+            coal_log,
+        ),
+        (
+            "a paced Load drops no window message of its document",
+            rl,
+            rl_log,
         ),
     ]);
     if std::env::var_os("NSH_GUEST_CLICK").is_some() {
