@@ -1079,6 +1079,28 @@ pub fn web_view_available() -> Answer<bool> {
     answer
 }
 
+/// Whether a sandboxed guest shows here
+/// ([`sandboxed_guest`](super::sandboxed_guest), [`crate::guest`]): the
+/// platform isolates guests, shows web views and the app's capabilities
+/// grant `webview`. Where it answers `false` a guest never loads its URL
+/// and reports [`crate::guest::GuestTermination::Unsupported`] (or
+/// `Denied`). To await in a task.
+pub fn sandboxed_guest_available() -> Answer<bool> {
+    let (answer, slot) = Answer::new();
+    act(Action::SandboxedGuestAvailable(slot));
+    answer
+}
+
+/// A handle for a sandboxed guest: put it on the guest with
+/// [`SandboxedGuest::guest_ref`](super::SandboxedGuest::guest_ref), then
+/// reply to its documents with [`crate::guest::GuestRef::post`].
+pub fn guest_ref() -> crate::guest::GuestRef {
+    crate::guest::GuestRef {
+        element: element_ref(),
+        channel: Rc::default(),
+    }
+}
+
 /// Starts recognizing what the user says (dictation; TS: `Speech.start`),
 /// as `request` asks: the session's events come from
 /// [`SpeechRecognition::next`], in a task. One session runs at a time:

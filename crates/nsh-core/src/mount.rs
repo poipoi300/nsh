@@ -87,6 +87,11 @@ pub struct WebProps {
     /// ([`crate::web_resource`]). Read when the platform makes the web
     /// view, as `incognito`.
     pub url_schemes: Vec<crate::web_resource::WebUrlScheme>,
+    /// A sandboxed guest to show instead of [`Self::source`] (which stays
+    /// [`WebSource::None`]): only platforms that isolate guests get it
+    /// ([`crate::platform::Environment::sandboxed_guests`]). Read when the
+    /// platform makes the web view, as `incognito`.
+    pub guest: Option<Arc<crate::guest::GuestConfig>>,
     /// Internal: an `on_download_pending` listener asks the platform to
     /// defer every download for the app's destination. A platform without
     /// web view requests cannot honor it, so the core gives it an inert
@@ -109,6 +114,7 @@ impl Default for WebProps {
             back_forward_gestures: false,
             incognito: false,
             url_schemes: Vec::new(),
+            guest: None,
             defer_downloads: false,
         }
     }

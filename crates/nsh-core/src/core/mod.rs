@@ -3560,6 +3560,40 @@ impl<M: TextEngine> Core<M> {
         Ok(())
     }
 
+    /// A sandboxed guest reaches the platform only where the platform
+    /// isolates guests, its URL is HTTP(S) and the app's `webview`
+    /// capability allows it. Otherwise the prop is withheld (the URL never
+    /// leaves the core, the web view shows nothing), the guest is closed and
+    /// its element hears why ([`crate::guest::GuestEvent::Terminated`]).
+    fn gate_guest(&mut self, key: Key, prop: NativeProp) -> NativeProp {
+        let NativeProp::Guest(Some(config)) = &prop else {
+            return prop;
+        };
+        let env = &self.components.environment;
+        let reason = if !env.sandboxed_guests || !env.web_views {
+            crate::guest::GuestTermination::Unsupported
+        } else if !crate::guest::is_guest_url(&config.url)
+            || !self.access.allows_webview(&config.url)
+        {
+            crate::guest::GuestTermination::Denied
+        } else {
+            return prop;
+        };
+        log::warn!(
+            target: "js",
+            "sandboxed guest not loaded ({reason:?}) on {}",
+            env.platform_name()
+        );
+        config.channel.close();
+        let id = self.nodes[key as usize].id;
+        self.events.push(crate::element::JsEvent::Event(
+            id,
+            EventKind::Message,
+            crate::guest::wire::terminated(None, &reason),
+        ));
+        NativeProp::Guest(None)
+    }
+
     /// Whether this platform cannot carry out a web view's manual
     /// downloads (`WebProps::defer_downloads`). Such a view keeps an inert
     /// page: it must not download automatically behind the app's back.
@@ -6059,6 +6093,7 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Native(prop) => {
                 self.check_web_policy(key, &prop);
+                let prop = self.gate_guest(key, prop);
                 if let NativeProp::Disabled(d) = prop {
                     // `disabled:` classes, on any element.
                     self.set_disabled(key, d);
@@ -6071,6 +6106,7 @@ impl<M: TextEngine> Core<M> {
                 {
                     let changed = match &prop {
                         NativeProp::Incognito(on) => Some(("`incognito` is", *on != p.incognito)),
+                        NativeProp::Guest(guest) => Some(("guest is", *guest != p.guest)),
                         // A re-render builds new handlers: only a change
                         // of the schemes served is worth a warning.
                         NativeProp::UrlSchemes(schemes) => Some((
@@ -6083,6 +6119,11 @@ impl<M: TextEngine> Core<M> {
                         _ => None,
                     };
                     if let Some((what, changed)) = changed {
+                        // A guest the platform will never show is closed, so
+                        // its ref reports it rather than staying silent.
+                        if changed && let NativeProp::Guest(Some(config)) = &prop {
+                            config.channel.close();
+                        }
                         if changed {
                             log::warn!(
                                 target: "js",
@@ -10607,6 +10648,7 @@ fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::WebView(p), P::BackForwardGestures(v)) => p.back_forward_gestures = v,
         (NativeProps::WebView(p), P::Incognito(v)) => p.incognito = v,
         (NativeProps::WebView(p), P::UrlSchemes(v)) => p.url_schemes = v,
+        (NativeProps::WebView(p), P::Guest(v)) => p.guest = v,
         (NativeProps::WebView(p), P::DeferDownloads(v)) => p.defer_downloads = v,
         (NativeProps::Video(p), P::Source(v)) => {
             p.source = match v {
@@ -10810,6 +10852,7 @@ fn shown_by(item: &MountItem) -> Shown {
                 // another program's.
                 C::ExitApp
                 | C::PostMessage { .. }
+                | C::GuestPost { .. }
                 | C::SendInput { .. }
                 | C::SetJsResponder { .. }
                 | C::ClearJsResponder

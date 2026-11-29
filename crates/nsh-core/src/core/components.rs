@@ -6278,6 +6278,12 @@ impl<M: TextEngine> Core<M> {
                     self.components.environment.web_views && self.access.allows_webviews();
                 answer.borrow_mut().deliver(available);
             }
+            Action::SandboxedGuestAvailable(answer) => {
+                let env = &self.components.environment;
+                let available =
+                    env.sandboxed_guests && env.web_views && self.access.allows_webviews();
+                answer.borrow_mut().deliver(available);
+            }
             Action::WebViewRequest {
                 node,
                 operation,

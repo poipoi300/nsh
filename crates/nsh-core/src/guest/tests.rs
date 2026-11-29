@@ -1,0 +1,260 @@
+//! The ingress gate on a deterministic clock: the times are the arguments.
+
+use std::time::Duration;
+
+use super::*;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A channel with one loaded document, and its generation.
+fn loaded(policy: GuestIngressPolicy) -> (GuestChannel, GuestGeneration) {
+    let channel = GuestChannel::new(policy);
+    let generation = channel.navigate().unwrap();
+    (channel, generation)
+}
+
+/// What a platform does at its boundary: queue only what is admitted.
+fn feed(
+    channel: &GuestChannel,
+    queue: &mut Vec<crate::EventPayload>,
+    now: Duration,
+    generation: GuestGeneration,
+    data: String,
+) -> Result<(), GuestRejection> {
+    let payload =
+        channel.admit_message(now, generation, data, true, true, GuestChannelKind::Port)?;
+    queue.push(payload);
+    Ok(())
+}
+
+#[test]
+fn the_size_cap_admits_the_boundary_and_rejects_one_byte_more() {
+    let (channel, g) = loaded(GuestIngressPolicy::default());
+    let mut queue = Vec::new();
+    let max = DEFAULT_MAX_MESSAGE_BYTES;
+    assert_eq!(
+        feed(&channel, &mut queue, ms(0), g, "a".repeat(max)),
+        Ok(())
+    );
+    assert_eq!(
+        feed(&channel, &mut queue, ms(0), g, "a".repeat(max + 1)),
+        Err(GuestRejection::TooLarge)
+    );
+    // UTF-8 bytes, not characters: 2 bytes each, one byte over.
+    let wide = "é".repeat(max / 2) + "a";
+    assert_eq!(wide.chars().count(), max / 2 + 1);
+    assert_eq!(
+        feed(&channel, &mut queue, ms(0), g, wide),
+        Err(GuestRejection::TooLarge)
+    );
+    // Only the admitted message reached the queue.
+    assert_eq!(queue.len(), 1);
+    let counts = channel.counts();
+    assert_eq!((counts.admitted, counts.rejected), (1, 2));
+    assert_eq!(channel.pending(), 1);
+}
+
+#[test]
+fn a_flood_is_cut_at_the_burst_and_resumes_after_refill() {
+    let policy = GuestIngressPolicy {
+        max_pending: usize::MAX,
+        ..Default::default()
+    };
+    let (channel, g) = loaded(policy);
+    let mut queue = Vec::new();
+    let mut verdicts = Vec::new();
+    for _ in 0..100 {
+        verdicts.push(feed(&channel, &mut queue, ms(1_000), g, "{}".into()));
+    }
+    assert!(verdicts[..32].iter().all(Result::is_ok));
+    assert!(
+        verdicts[32..]
+            .iter()
+            .all(|v| *v == Err(GuestRejection::RateLimited))
+    );
+    assert_eq!(queue.len(), 32);
+    // 60 per second: one token after 16.67 ms, none at 16 ms.
+    assert_eq!(
+        feed(&channel, &mut queue, ms(1_016), g, "{}".into()),
+        Err(GuestRejection::RateLimited)
+    );
+    assert_eq!(
+        feed(&channel, &mut queue, ms(1_017), g, "{}".into()),
+        Ok(())
+    );
+    assert_eq!(
+        feed(&channel, &mut queue, ms(1_017), g, "{}".into()),
+        Err(GuestRejection::RateLimited)
+    );
+    // A full second refills the whole burst, and no more.
+    let later: Vec<_> = (0..40)
+        .map(|_| feed(&channel, &mut queue, ms(3_000), g, "{}".into()))
+        .collect();
+    assert_eq!(later.iter().filter(|v| v.is_ok()).count(), 32);
+    let counts = channel.counts();
+    assert_eq!(counts.admitted as usize, queue.len());
+    assert_eq!(counts.admitted, 32 + 1 + 32);
+    assert_eq!(counts.rejected, 68 + 2 + 8);
+}
+
+#[test]
+fn a_clock_going_backwards_never_refills() {
+    let policy = GuestIngressPolicy {
+        burst: 1,
+        per_second: 1,
+        ..Default::default()
+    };
+    let (channel, g) = loaded(policy);
+    assert_eq!(channel.admit(ms(5_000), g, 2), Ok(()));
+    assert_eq!(channel.admit(ms(0), g, 2), Err(GuestRejection::RateLimited));
+    assert_eq!(
+        channel.admit(ms(5_999), g, 2),
+        Err(GuestRejection::RateLimited)
+    );
+    channel.deliver(g);
+    assert_eq!(channel.admit(ms(6_000), g, 2), Ok(()));
+}
+
+#[test]
+fn the_pending_queue_is_bounded_until_the_app_handles_messages() {
+    let (channel, g) = loaded(GuestIngressPolicy::default());
+    let mut queue = Vec::new();
+    for _ in 0..16 {
+        feed(&channel, &mut queue, ms(0), g, "{}".into()).unwrap();
+    }
+    assert_eq!(
+        feed(&channel, &mut queue, ms(0), g, "{}".into()),
+        Err(GuestRejection::QueueFull)
+    );
+    // The app handles two: two places free up (tokens remain).
+    assert!(channel.deliver(g));
+    assert!(channel.deliver(g));
+    assert_eq!(feed(&channel, &mut queue, ms(0), g, "{}".into()), Ok(()));
+    assert_eq!(feed(&channel, &mut queue, ms(0), g, "{}".into()), Ok(()));
+    assert_eq!(
+        feed(&channel, &mut queue, ms(0), g, "{}".into()),
+        Err(GuestRejection::QueueFull)
+    );
+    assert_eq!(queue.len(), 18);
+    assert_eq!(channel.pending(), 16);
+}
+
+#[test]
+fn messages_of_an_earlier_document_are_rejected_or_dropped() {
+    let (channel, first) = loaded(GuestIngressPolicy::default());
+    assert_eq!(channel.admit(ms(0), first, 2), Ok(()));
+    // The frame navigates before the app handled it.
+    let second = channel.navigate().unwrap();
+    assert_ne!(first, second);
+    assert!(
+        !channel.deliver(first),
+        "a late message of the old document is dropped"
+    );
+    assert_eq!(channel.admit(ms(0), first, 2), Err(GuestRejection::Stale));
+    assert_eq!(channel.admit(ms(0), second, 2), Ok(()));
+    assert!(channel.deliver(second));
+    // No document yet, or a forged zero: stale.
+    assert_eq!(
+        channel.admit(ms(0), GuestGeneration::from_raw(0), 2),
+        Err(GuestRejection::Stale)
+    );
+    assert_eq!(
+        GuestChannel::new(GuestIngressPolicy::default()).admit(ms(0), first, 2),
+        Err(GuestRejection::Stale)
+    );
+    let counts = channel.counts();
+    assert_eq!(
+        (counts.admitted, counts.delivered, counts.dropped),
+        (2, 1, 1)
+    );
+}
+
+#[test]
+fn replies_go_only_to_the_current_document_of_an_open_guest() {
+    let (channel, first) = loaded(GuestIngressPolicy::default());
+    assert_eq!(channel.check_post(first, 10), Ok(()));
+    assert_eq!(
+        channel.check_post(first, DEFAULT_MAX_MESSAGE_BYTES + 1),
+        Err(GuestPostError::TooLarge)
+    );
+    let second = channel.navigate().unwrap();
+    assert_eq!(channel.check_post(first, 10), Err(GuestPostError::Stale));
+    assert_eq!(channel.check_post(second, 10), Ok(()));
+    channel.close();
+    assert_eq!(channel.check_post(second, 10), Err(GuestPostError::Closed));
+    assert_eq!(channel.admit(ms(0), second, 2), Err(GuestRejection::Closed));
+    assert_eq!(channel.navigate(), None);
+    assert_eq!(channel.current(), None);
+    assert_eq!(channel.counts().posted, 2);
+}
+
+#[test]
+fn relay_numbered_documents_only_move_forward() {
+    let channel = GuestChannel::new(GuestIngressPolicy::default());
+    assert!(channel.begin(GuestGeneration::from_raw(1)));
+    assert!(!channel.begin(GuestGeneration::from_raw(1)));
+    assert!(channel.begin(GuestGeneration::from_raw(3)));
+    assert!(!channel.begin(GuestGeneration::from_raw(2)));
+    assert_eq!(channel.current(), Some(GuestGeneration::from_raw(3)));
+}
+
+#[test]
+fn only_absolute_http_urls_with_a_host_are_guests() {
+    for url in [
+        "https://apps.example.com/x?y#z",
+        "http://127.0.0.1:8080/",
+        "HTTPS://Example.COM",
+    ] {
+        assert!(is_guest_url(url), "{url}");
+    }
+    for url in [
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+        "about:blank",
+        "blob:https://example.com/1",
+        "https://",
+        "http:///path",
+        "https://?x",
+        "https://exa mple.com",
+        "https://example.com/\n",
+        "ftp://example.com/",
+        "//example.com/",
+    ] {
+        assert!(!is_guest_url(url), "{url}");
+    }
+}
+
+#[test]
+fn the_sandbox_never_grants_same_origin_popups_or_top_navigation() {
+    let all = GuestPermissions {
+        scripts: true,
+        forms: true,
+        fullscreen: true,
+        clipboard_write: true,
+    };
+    let sandbox = all.sandbox();
+    assert_eq!(sandbox, "allow-scripts allow-forms");
+    assert_eq!(all.allow(), "fullscreen; clipboard-write");
+    let none = GuestPermissions {
+        scripts: false,
+        forms: false,
+        ..Default::default()
+    };
+    assert_eq!(none.sandbox(), "");
+    assert_eq!(GuestPermissions::default().allow(), "");
+}
+
+#[test]
+fn activation_never_comes_without_focus() {
+    let (channel, g) = loaded(GuestIngressPolicy::default());
+    let payload = channel
+        .admit_message(ms(0), g, "{}".into(), false, true, GuestChannelKind::Window)
+        .unwrap();
+    assert!(!wire::bool_field(&payload, "activated"));
+    assert_eq!(wire::str_field(&payload, "channel"), Some("window"));
+    assert_eq!(wire::generation_field(&payload), Some(g));
+}
+

@@ -28,6 +28,7 @@ pub mod file_type;
 pub mod filesystem;
 pub mod geometry;
 mod grid;
+pub mod guest;
 pub mod host_channel;
 pub mod i18n;
 pub mod id_table;

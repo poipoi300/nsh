@@ -166,6 +166,9 @@ pub(crate) enum Action {
     /// Whether a web view shows a page here: the platform shows web views
     /// and the app holds `webview`; the answer resolves the slot.
     WebViewAvailable(AnswerSlot<bool>),
+    /// Whether a sandboxed guest shows here: the platform isolates guests,
+    /// shows web views and the app holds `webview`.
+    SandboxedGuestAvailable(AnswerSlot<bool>),
     /// A request on a web view ([`crate::webview`]) the core sends to the
     /// platform once the target is known to be a mounted, granted web
     /// view; its reply resolves `answer`.

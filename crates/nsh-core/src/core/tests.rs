@@ -43130,3 +43130,367 @@ mod download_decisions {
         drop(future);
     }
 }
+
+/// Sandboxed guests in the core: the mount gate, the generations and the
+/// replies, with the platform's side played by the test.
+mod sandboxed_guests {
+    use std::time::Duration;
+
+    use super::{views::texts, *};
+    use crate::guest::{GuestChannelKind, GuestConfig};
+    use crate::prelude::*;
+
+    thread_local! {
+        static URL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        static GUEST: std::cell::RefCell<Option<GuestRef>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A guest at [`URL`] whose events are shown as text. It replies to
+    /// each message; its buttons unmount it, replace it with another guest
+    /// on the same ref, and reply to its first document.
+    #[component]
+    fn Guest() -> impl IntoElement {
+        let heard = signal(String::from("nothing"));
+        let replied = signal(String::from("no reply"));
+        let hidden = signal(false);
+        let round = signal(0_u32);
+        let guest = guest_ref();
+        GUEST.with(|g| *g.borrow_mut() = Some(guest.clone()));
+        let url = URL.with(|u| u.borrow().clone());
+        let reply_guest = guest.clone();
+        let first_guest = guest.clone();
+        view()
+            .child(dynamic(move || {
+                if hidden.get() {
+                    return view().into_element();
+                }
+                let url = if round.get() == 0 {
+                    url.clone()
+                } else {
+                    format!("{url}?round={}", round.get())
+                };
+                let reply_guest = reply_guest.clone();
+                sandboxed_guest(url, GuestOptions::default())
+                    .guest_ref(&guest)
+                    .on_event(move |event: &GuestEvent| {
+                        heard.set(match event {
+                            GuestEvent::Load { generation } => format!("load {}", generation.get()),
+                            GuestEvent::Message(m) => {
+                                let reply = reply_guest
+                                    .post(m.generation, format!(r#"{{"re":{}}}"#, m.data));
+                                replied.set(format!("reply {reply:?}"));
+                                format!(
+                                    "message {} {} {:?} focused={} activated={}",
+                                    m.generation.get(),
+                                    m.data,
+                                    m.channel,
+                                    m.focused,
+                                    m.activated
+                                )
+                            }
+                            GuestEvent::Terminated { reason, .. } => {
+                                format!("terminated {reason:?}")
+                            }
+                        })
+                    })
+                    .into_element()
+            }))
+            .child(text(move || heard.get()))
+            .child(text(move || replied.get()))
+            .child(
+                view()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .on_press(move |_: &()| hidden.set(true)),
+            )
+            .child(
+                view()
+                    .w(px(5.0))
+                    .h(px(5.0))
+                    .on_press(move |_: &()| round.update(|r| *r += 1)),
+            )
+            .child(view().w(px(5.0)).h(px(5.0)).on_press(move |_: &()| {
+                let reply = first_guest.post(GuestGeneration::from_raw(1), r#"{"late":true}"#);
+                replied.set(format!("first {reply:?}"));
+            }))
+    }
+
+    fn mount(
+        sandboxed_guests: bool,
+        url: &str,
+        declared: Option<serde_json::Value>,
+    ) -> Core<FakeEngine> {
+        URL.with(|u| *u.borrow_mut() = url.into());
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            sandboxed_guests,
+            ..Default::default()
+        });
+        if let Some(declared) = declared {
+            c.set_access(Arc::new(crate::access::Access {
+                declared: crate::access::Capabilities::from_json(&declared).unwrap(),
+                granted: None,
+            }));
+        }
+        c.mount_root(&crate::element::Root::new::<Guest>(|| ()));
+        c
+    }
+
+    /// Hands the core's events to the components; what they show then.
+    fn settle(c: &mut Core<FakeEngine>) -> Vec<String> {
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            let mut events = Vec::new();
+            c.take_events(&mut events);
+            for event in events {
+                if let crate::element::JsEvent::Event(id, kind, payload) = event {
+                    c.component_event(id, kind, &payload);
+                }
+            }
+            if let Some(batch) = c.commit() {
+                shown.extend(texts(&batch));
+            }
+        }
+        shown
+    }
+
+    /// The web view node and the guest it was mounted with.
+    fn mounted(batch: &MountBatch) -> Option<(NodeId, Option<Arc<GuestConfig>>, crate::WebSource)> {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::NativeProps {
+                id,
+                props: crate::NativeProps::WebView(p),
+            } => Some((*id, p.guest.clone(), p.source.clone())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_platform_that_cannot_isolate_guests_never_gets_the_url() {
+        let mut c = mount(false, "https://guest.example/app", None);
+        let batch = c.commit().unwrap();
+        let (_, guest, source) = mounted(&batch).expect("a web view node");
+        assert!(guest.is_none());
+        assert_eq!(source, crate::WebSource::None);
+        assert!(!format!("{batch:?}").contains("guest.example"));
+        let shown = settle(&mut c);
+        assert!(
+            shown.contains(&"terminated Unsupported".to_string()),
+            "{shown:?}"
+        );
+        let channel = GUEST.with(|g| g.borrow().as_ref().unwrap().channel().unwrap());
+        assert!(!channel.is_open());
+    }
+
+    #[test]
+    fn urls_that_are_not_http_or_not_granted_are_denied() {
+        for (url, declared) in [
+            ("javascript:alert(1)", None),
+            ("file:///etc/passwd", None),
+            (
+                "https://other.example/",
+                Some(serde_json::json!({ "webview": { "hosts": ["guest.example"] } })),
+            ),
+        ] {
+            let mut c = mount(true, url, declared);
+            let batch = c.commit().unwrap();
+            let (_, guest, _) = mounted(&batch).expect("a web view node");
+            assert!(guest.is_none(), "{url}");
+            let shown = settle(&mut c);
+            assert!(
+                shown.contains(&"terminated Denied".to_string()),
+                "{url}: {shown:?}"
+            );
+        }
+        // A granted host loads.
+        let mut c = mount(
+            true,
+            "https://guest.example/app",
+            Some(serde_json::json!({ "webview": { "hosts": ["guest.example"] } })),
+        );
+        let (_, guest, _) = mounted(&c.commit().unwrap()).unwrap();
+        assert_eq!(&*guest.unwrap().url, "https://guest.example/app");
+    }
+
+    #[test]
+    fn messages_carry_their_generation_and_stale_ones_never_reach_the_app() {
+        let mut c = mount(true, "https://guest.example/app", None);
+        let batch = c.commit().unwrap();
+        let (id, guest, source) = mounted(&batch).unwrap();
+        // The platform shows the guest; the web view loads no page of its own.
+        assert_eq!(source, crate::WebSource::None);
+        let channel = guest.unwrap().channel.clone();
+        let t = Duration::ZERO;
+        // The platform sees the first document start and load.
+        let first = channel.navigate().unwrap();
+        c.component_event(id, EventKind::Message, &crate::guest::wire::load(first));
+        assert!(settle(&mut c).contains(&"load 1".to_string()));
+        let payload = channel
+            .admit_message(
+                t,
+                first,
+                r#"{"a":1}"#.into(),
+                true,
+                true,
+                GuestChannelKind::Port,
+            )
+            .unwrap();
+        c.component_event(id, EventKind::Message, &payload);
+        assert!(
+            settle(&mut c)
+                .contains(&r#"message 1 {"a":1} Port focused=true activated=true"#.to_string())
+        );
+        // Admitted, then the frame navigates before the app handles it.
+        let late = channel
+            .admit_message(
+                t,
+                first,
+                r#"{"late":1}"#.into(),
+                false,
+                false,
+                GuestChannelKind::Window,
+            )
+            .unwrap();
+        let second = channel.navigate().unwrap();
+        c.component_event(id, EventKind::Message, &late);
+        let shown = settle(&mut c);
+        assert!(!shown.iter().any(|s| s.contains("late")), "{shown:?}");
+        // After the navigation the old document is refused at the boundary.
+        assert_eq!(
+            channel.admit_message(t, first, "{}".into(), false, false, GuestChannelKind::Port),
+            Err(crate::guest::GuestRejection::Stale)
+        );
+        // A load event of an old document is not reported either.
+        c.component_event(id, EventKind::Message, &crate::guest::wire::load(first));
+        assert!(!settle(&mut c).contains(&"load 1".to_string()));
+        c.component_event(id, EventKind::Message, &crate::guest::wire::load(second));
+        assert!(settle(&mut c).contains(&"load 2".to_string()));
+        let counts = channel.counts();
+        assert_eq!(
+            (
+                counts.admitted,
+                counts.delivered,
+                counts.dropped,
+                counts.rejected
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(channel.pending(), 0);
+    }
+
+    /// The `GuestPost` commands a batch carries, by node.
+    fn posts(batch: &MountBatch) -> Vec<(NodeId, u64, String)> {
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Command {
+                    id,
+                    command: crate::Command::GuestPost { generation, data },
+                } => Some((*id, *generation, data.to_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The press targets of a batch, in order: hide, replace, reply to
+    /// the first document.
+    fn buttons(batch: &MountBatch) -> Vec<NodeId> {
+        batch
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn message(
+        channel: &crate::guest::GuestChannel,
+        g: GuestGeneration,
+        data: &str,
+    ) -> EventPayload {
+        channel
+            .admit_message(
+                Duration::ZERO,
+                g,
+                data.into(),
+                true,
+                false,
+                GuestChannelKind::Port,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn replies_reach_only_the_current_document_and_stop_at_unmount() {
+        let mut c = mount(true, "https://guest.example/app", None);
+        let batch = c.commit().unwrap();
+        let (id, guest, _) = mounted(&batch).unwrap();
+        let [hide, _, reply_first] = buttons(&batch)[..] else {
+            panic!("three buttons");
+        };
+        let channel = guest.unwrap().channel.clone();
+        // No document yet: a reply to generation 1 is stale.
+        assert!(c.component_event(reply_first, EventKind::Press, &EventPayload::None));
+        assert!(settle(&mut c).contains(&"first Err(Stale)".to_string()));
+        let first = channel.navigate().unwrap();
+        c.component_event(id, EventKind::Message, &message(&channel, first, "1"));
+        c.run_component_tasks();
+        let batch = c.commit().unwrap();
+        assert!(
+            texts(&batch).contains(&"reply Ok(())".to_string()),
+            "{:?}",
+            texts(&batch)
+        );
+        assert_eq!(posts(&batch), [(id, 1, r#"{"re":1}"#.to_string())]);
+        // The frame navigates: a reply to the first document is refused
+        // before it reaches the platform.
+        let second = channel.navigate().unwrap();
+        assert!(c.component_event(reply_first, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(texts(&batch).contains(&"first Err(Stale)".to_string()));
+        assert!(posts(&batch).is_empty());
+        c.component_event(id, EventKind::Message, &message(&channel, second, "2"));
+        let batch = c.commit().unwrap();
+        assert_eq!(posts(&batch), [(id, 2, r#"{"re":2}"#.to_string())]);
+        // Unmounting closes the guest: no more replies or messages.
+        assert!(c.component_event(hide, EventKind::Press, &EventPayload::None));
+        settle(&mut c);
+        assert!(!channel.is_open());
+        assert_eq!(
+            channel.admit(Duration::ZERO, second, 2),
+            Err(crate::guest::GuestRejection::Closed)
+        );
+        let guest = GUEST.with(|g| g.borrow().clone().unwrap());
+        assert_eq!(guest.current(), None);
+    }
+
+    #[test]
+    fn a_replacement_invalidates_the_guest_the_ref_was_on() {
+        let mut c = mount(true, "https://guest.example/app", None);
+        let batch = c.commit().unwrap();
+        let (_, guest, _) = mounted(&batch).unwrap();
+        let [_, replace, reply_first] = buttons(&batch)[..] else {
+            panic!("three buttons");
+        };
+        let first = guest.unwrap().channel.clone();
+        first.navigate().unwrap();
+        assert!(c.component_event(replace, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let (_, guest, _) = mounted(&batch).expect("the replacement is mounted");
+        let second = guest.unwrap().channel.clone();
+        assert!(
+            !first.is_open(),
+            "the first guest's generation is invalidated"
+        );
+        assert!(second.is_open());
+        let handle = GUEST.with(|g| g.borrow().clone().unwrap());
+        assert!(handle.channel().is_some_and(|c| Arc::ptr_eq(&c, &second)));
+        // Generation 1 of the replacement is not the first guest's 1: nothing
+        // loaded there yet.
+        assert!(c.component_event(reply_first, EventKind::Press, &EventPayload::None));
+        assert!(settle(&mut c).contains(&"first Err(Stale)".to_string()));
+    }
+}

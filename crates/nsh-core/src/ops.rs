@@ -2301,6 +2301,15 @@ pub enum Command {
     },
     /// Send a message to a web view's page (`window.onmessage` data).
     PostMessage(String),
+    /// Send `data` (JSON text) to a sandboxed guest's document
+    /// `generation` on its document port ([`crate::guest::GuestRef::post`]):
+    /// dropped when that document is no longer current.
+    GuestPost {
+        /// The document it is for.
+        generation: u64,
+        /// The message.
+        data: std::sync::Arc<str>,
+    },
     /// Give a web view's page input as the user's own (trusted events).
     SendInput(WebInput),
     /// Load a page in a web view with headers on its request.
@@ -3437,6 +3446,11 @@ pub enum NativeProp {
     /// `WebView::url_scheme`). Read when the web view is made, as
     /// `incognito`.
     UrlSchemes(Vec<crate::web_resource::WebUrlScheme>),
+    /// The sandboxed guest a web view element shows instead of a page
+    /// (Rust's `sandboxed_guest`, [`crate::guest`]). Read when the web view
+    /// is made, as `incognito`; the core hands it to a platform only when
+    /// that platform isolates guests.
+    Guest(Option<std::sync::Arc<crate::guest::GuestConfig>>),
     /// Internal: the web view has an `on_download_pending` listener, so it
     /// must defer downloads for the app's destination. A platform without
     /// web view requests cannot do that; the core keeps its page inert

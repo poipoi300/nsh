@@ -230,6 +230,12 @@ host_element! {
 }
 
 host_element! {
+    /// A sandboxed guest document, made by [`sandboxed_guest`]
+    /// ([`crate::guest`]).
+    SandboxedGuest
+}
+
+host_element! {
     /// A video player (`<video>`), made by [`video`].
     Video
 }
@@ -667,6 +673,42 @@ pub fn web_view(url: impl IntoReactive<String>) -> WebView {
 /// `base_url` (TS: `html` and `baseUrl`).
 pub fn web_view_html(html: impl IntoReactive<String>, base_url: Option<&str>) -> WebView {
     WebView(ElNode::new(Tag::WebView)).html(html, base_url)
+}
+
+/// An untrusted HTTP(S) document `url`, isolated from the app
+/// ([`crate::guest`]): an opaque sandboxed frame in NSH's own outer
+/// document, with no access to the app's bridge, cookies, storage or
+/// document, and ingress limits before anything reaches the engine. Only
+/// platforms that isolate guests load it
+/// ([`sandboxed_guest_available`](super::sandboxed_guest_available));
+/// elsewhere, or for a URL that is not HTTP(S) or not granted by the
+/// `webview` capability, nothing loads and
+/// [`on_event`](SandboxedGuest::on_event) hears
+/// [`GuestEvent::Terminated`](crate::guest::GuestEvent::Terminated). The
+/// URL and options are read when the guest is made.
+pub fn sandboxed_guest(
+    url: impl Into<String>,
+    options: crate::guest::GuestOptions,
+) -> SandboxedGuest {
+    let url: Arc<str> = url.into().into();
+    let channel = Arc::new(crate::guest::GuestChannel::new(options.ingress.clone()));
+    // An unmounted guest (its owner disposed) sends and hears nothing more.
+    super::cleanup({
+        let channel = channel.clone();
+        move || channel.close()
+    });
+    let config = crate::guest::GuestConfig {
+        url,
+        options,
+        channel,
+    };
+    // A web view reads its guest when it is made: each guest gets a web
+    // view of its own, never one a region made again would reuse.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let key = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let guest = SandboxedGuest(ElNode::new(Tag::WebView))
+        .set(Prop::Native(NativeProp::Guest(Some(Arc::new(config)))));
+    super::Element::key(guest, format!("nsh-sandboxed-guest-{key}"))
 }
 
 /// A video playing the file or stream at `url` (a bound one plays the new
@@ -1471,6 +1513,92 @@ impl Orientation {
             Orientation::LandscapeLeft => M::LANDSCAPE_LEFT,
             Orientation::LandscapeRight => M::LANDSCAPE_RIGHT,
         }
+    }
+}
+
+impl SandboxedGuest {
+    fn channel(&self) -> Option<Arc<crate::guest::GuestChannel>> {
+        self.0.attrs.props.iter().find_map(|p| match p {
+            Prop::Native(NativeProp::Guest(Some(config))) => Some(config.channel.clone()),
+            _ => None,
+        })
+    }
+
+    /// Puts `guest` on this guest: its replies go to this guest's
+    /// documents. A guest it was on before is closed (its generation
+    /// invalidated): one ref reaches one guest at a time.
+    pub fn guest_ref(mut self, guest: &crate::guest::GuestRef) -> Self {
+        let channel = self.channel();
+        if let Some(old) = guest.channel.replace(channel.clone())
+            && channel.as_ref().is_none_or(|new| !Arc::ptr_eq(&old, new))
+        {
+            old.close();
+        }
+        self = super::Element::element_ref(self, &guest.element);
+        self
+    }
+
+    /// What the guest reports: its documents loading, its messages (with
+    /// the generation, focus and activation NSH measured) and its end.
+    /// Messages of a document that is no longer current, or that arrive
+    /// after the guest closed, are dropped before they reach `listener`.
+    /// One listener per guest: a second call replaces the first.
+    pub fn on_event<M>(mut self, listener: impl IntoListener<crate::guest::GuestEvent, M>) -> Self {
+        let Some(channel) = self.channel() else {
+            return self;
+        };
+        let listener = listener.into_listener();
+        let listener = listener.wrap(move |inner, payload: &crate::EventPayload| {
+            if let Some(event) = guest_event(&channel, payload) {
+                inner(&event);
+            }
+        });
+        self.0
+            .handlers
+            .retain(|(kind, _)| *kind != EventKind::Message);
+        self.0.handlers.push((EventKind::Message, listener));
+        self
+    }
+}
+
+/// The guest event `payload` carries, if it is still current
+/// ([`crate::guest::GuestChannel::deliver`]).
+fn guest_event(
+    channel: &crate::guest::GuestChannel,
+    payload: &crate::EventPayload,
+) -> Option<crate::guest::GuestEvent> {
+    use crate::guest::{GuestChannelKind, GuestEvent, GuestMessage, wire};
+    match wire::str_field(payload, "guest")? {
+        "message" => {
+            let generation = wire::generation_field(payload)?;
+            // Releases its place in the pending queue even when dropped.
+            if !channel.deliver(generation) {
+                return None;
+            }
+            Some(GuestEvent::Message(GuestMessage {
+                generation,
+                data: wire::str_field(payload, "data")?.to_owned(),
+                focused: wire::bool_field(payload, "focused"),
+                activated: wire::bool_field(payload, "focused")
+                    && wire::bool_field(payload, "activated"),
+                channel: GuestChannelKind::parse(wire::str_field(payload, "channel")?)?,
+            }))
+        }
+        "load" => {
+            let generation = wire::generation_field(payload)?;
+            channel
+                .is_current(generation)
+                .then_some(GuestEvent::Load { generation })
+        }
+        "terminated" => {
+            let reason = wire::termination(wire::str_field(payload, "reason")?)?;
+            channel.close();
+            Some(GuestEvent::Terminated {
+                generation: wire::generation_field(payload),
+                reason,
+            })
+        }
+        _ => None,
     }
 }
 
