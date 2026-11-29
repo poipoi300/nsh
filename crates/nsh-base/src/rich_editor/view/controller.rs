@@ -1284,7 +1284,8 @@ impl Rv {
     /// A paste: files go to the app (`onPasteFiles`); text and HTML to the
     /// plugins' `handle_paste_event`, both together, then, unless one
     /// handled them, into the document. HTML over [`PASTE_HTML_LIMIT`] is
-    /// dropped before either sees it.
+    /// dropped before either sees it (`dropped.html`); a paste the platform
+    /// left everything out of still reaches the plugins.
     pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
         if !self.editable() {
             return;
@@ -1303,6 +1304,7 @@ impl Rv {
                 .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
                     files,
                     uris: p.uris.clone(),
+                    dropped: p.dropped.files > 0 || p.dropped.uris > 0,
                 }));
             return;
         }
@@ -1312,10 +1314,15 @@ impl Rv {
         } else {
             log::debug!("RichEditor: pasted HTML over {PASTE_HTML_LIMIT} UTF-16 units dropped");
             // Files and URIs went to `onPasteFiles` above.
-            bounded = nsh_core::PasteEvent::new(p.text.clone());
+            let mut text_only = nsh_core::PasteEvent::new(p.text.clone());
+            text_only.dropped = p.dropped;
+            text_only.dropped.html = true;
+            bounded = text_only;
             &bounded
         };
-        if p.text.is_empty() && p.html.is_empty() {
+        // A paste whose flavors were left out still reaches the plugins,
+        // which tell the user.
+        if p.text.is_empty() && p.html.is_empty() && !p.dropped.any() {
             return;
         }
         let state = self.session.state();

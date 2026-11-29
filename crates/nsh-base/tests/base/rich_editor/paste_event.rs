@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use nsh_base::rich_editor::{
     state::{EditorState, PluginSpec, Transaction, TransactionOrigin},
-    view::PASTE_HTML_LIMIT,
+    view::{PASTE_HTML_LIMIT, RichEditorPastedFiles},
 };
-use nsh_core::{EventKind, EventPayload, PastedFile};
+use nsh_core::{EventKind, EventPayload, PasteDropped, PastedFile};
 
 use super::*;
 
@@ -18,6 +18,7 @@ use super::*;
 #[derive(Default)]
 struct Seen {
     pastes: Vec<(String, String)>,
+    dropped: Vec<PasteDropped>,
     origins: Vec<Option<TransactionOrigin>>,
 }
 
@@ -42,6 +43,7 @@ impl PluginSpec for Recorder {
             .unwrap()
             .pastes
             .push((event.text.clone(), event.html.clone()));
+        self.seen.lock().unwrap().dropped.push(event.dropped);
         if !self.consume {
             return false;
         }
@@ -96,7 +98,7 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
         }
     };
     let shown = signal(read());
-    let files = signal(0usize);
+    let files = signal((0usize, false));
     let editable = props.editable;
     view()
         .child(
@@ -107,12 +109,20 @@ fn PasteHarness(props: PasteHarnessProps) -> impl IntoElement {
                     .accessibility_label("Pasted into")
                     .size_full()
                     .on_change(move |_: &_| shown.set(read()))
-                    .on_paste_files(move |_: &_| files.set(files.get_untracked() + 1)),
+                    .on_paste_files(move |f: &RichEditorPastedFiles| {
+                        files.set((files.get_untracked().0 + 1, f.dropped))
+                    }),
             ),
         )
         .child(text(move || format!("Doc {:?}", shown.get().0)))
         .child(text(move || format!("Tree {}", shown.get().1)))
-        .child(text(move || format!("Files {}", files.get())))
+        .child(text(move || {
+            let (count, dropped) = files.get();
+            format!(
+                "Files {count}{}",
+                if dropped { " some dropped" } else { "" }
+            )
+        }))
         .child(text("Ready"))
 }
 
@@ -278,4 +288,30 @@ fn html_over_the_limit_is_dropped_and_the_text_kept() {
     app.paste("id:editor", &paste_of("kept", &html)).unwrap();
     see(&mut app, &doc("«kept»"));
     assert_eq!(pastes(&seen), [("kept".to_owned(), String::new())]);
+    // The plugin hears the HTML was left out.
+    let dropped = seen.lock().unwrap().dropped.clone();
+    assert!(dropped[0].html && !dropped[0].text);
+}
+
+/// A paste the platform left everything out of (text past its limit, so
+/// `text` is empty) still reaches the plugins, which tell the user; an
+/// app hears files left out with the files it got.
+#[test]
+fn a_paste_left_out_past_a_limit_still_reaches_the_hook() {
+    let (mut app, seen) = start_recorded(paragraphs(&[""]), true, true);
+    let mut paste = paste_of("", "");
+    paste.dropped.text = true;
+    app.paste("id:editor", &paste).unwrap();
+    see(&mut app, &doc("«»"));
+    assert_eq!(pastes(&seen), [(String::new(), String::new())]);
+    assert!(seen.lock().unwrap().dropped[0].text);
+
+    let mut paste = paste_of("", "");
+    paste
+        .files
+        .push(PastedFile::new("a.png", "image/png", vec![1]));
+    paste.dropped.files = 3;
+    app.paste("id:editor", &paste).unwrap();
+    see(&mut app, "Files 1 some dropped");
+    assert_eq!(pastes(&seen).len(), 1);
 }

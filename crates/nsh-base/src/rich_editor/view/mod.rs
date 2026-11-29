@@ -168,6 +168,9 @@ pub struct RichEditorPastedFiles {
     pub files: Vec<RichEditorFile>,
     /// `file:` URLs of local files copied in a file manager.
     pub uris: Vec<String>,
+    /// Some files or URLs were left out, past the platform's limits
+    /// (`PasteEvent::dropped`): an app tells the user.
+    pub dropped: bool,
 }
 
 /// A `RichEditor`'s selection, in document positions.

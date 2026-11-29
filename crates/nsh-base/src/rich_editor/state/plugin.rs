@@ -232,7 +232,9 @@ pub trait PluginSpec: Send + Sync {
     /// instead): both flavors of one paste together, the one the clipboard
     /// did not hold empty, HTML longer than
     /// [`PASTE_HTML_LIMIT`](crate::rich_editor::view::PASTE_HTML_LIMIT)
-    /// empty. The HTML is what the clipboard held, unread by NSH: it is
+    /// empty, and [`PasteEvent::dropped`](nsh_core::PasteEvent::dropped) says
+    /// what was left out past a limit (a paste may then be empty, to tell
+    /// the user it was too large). The HTML is what the clipboard held, unread by NSH: it is
     /// untrusted. What it dispatches without an origin of its own takes
     /// origin `Paste` and the meta `paste`, as the view's own paste.
     fn handle_paste_event(
