@@ -315,3 +315,26 @@ fn a_paste_left_out_past_a_limit_still_reaches_the_hook() {
     see(&mut app, "Files 1 some dropped");
     assert_eq!(pastes(&seen).len(), 1);
 }
+
+/// A paste whose files or `file:` URLs were all left out past their limits
+/// (one image over 80 MiB, a file manager's URLs too long) is still a file
+/// paste (review round 3): `onPasteFiles` hears `dropped`, and nothing the
+/// clipboard holds beside them (a browser's `<img>`, a file manager's path
+/// text) goes into the document, whether a plugin would take it or not.
+#[test]
+fn a_paste_whose_files_were_all_left_out_inserts_nothing() {
+    for consume in [false, true] {
+        let (mut app, seen) = start_recorded(paragraphs(&[""]), consume, true);
+        let mut image = paste_of("shot.png", "<img src=\"x\">");
+        image.dropped.files = 1;
+        app.paste("id:editor", &image).unwrap();
+        see(&mut app, "Files 1 some dropped");
+        let mut paths = paste_of("/tmp/huge_name", "");
+        paths.dropped.uris = 1;
+        app.paste("id:editor", &paths).unwrap();
+        see(&mut app, "Files 2 some dropped");
+        app.wait(Duration::from_millis(100)).unwrap();
+        see(&mut app, r#"Tree doc(paragraph)"#);
+        assert!(pastes(&seen).is_empty(), "consume {consume}");
+    }
+}

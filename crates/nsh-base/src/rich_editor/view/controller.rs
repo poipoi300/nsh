@@ -1290,7 +1290,10 @@ impl Rv {
         if !self.editable() {
             return;
         }
-        if !p.files.is_empty() || !p.uris.is_empty() {
+        // Files and URLs all left out past their limits are a file paste
+        // too: it inserts nothing (not the HTML image or the path a
+        // clipboard holds beside them) and `onPasteFiles` hears `dropped`.
+        if !p.files.is_empty() || !p.uris.is_empty() || p.dropped.files > 0 || p.dropped.uris > 0 {
             let files = p
                 .files
                 .iter()
