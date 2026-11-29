@@ -1528,9 +1528,11 @@ async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
     let text = board.read_text_future().await.ok().flatten();
     let mut paste = nsh_core::PasteEvent::new(text.map(|t| t.to_string()).unwrap_or_default());
     if has_html {
-        paste.html = read_html(board, nsh_core::PasteEvent::HTML_LIMIT)
-            .await
-            .unwrap_or_default();
+        match read_html(board, nsh_core::PasteEvent::HTML_LIMIT).await {
+            PastedHtml::Kept(html) => paste.html = html,
+            PastedHtml::TooLong => paste.dropped.html = true,
+            PastedHtml::Unread => {}
+        }
     }
     if has_files
         && let Ok(value) = board
@@ -1544,6 +1546,7 @@ async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
             .filter(|file| file.path().is_some_and(|path| path.is_absolute()))
             .map(|file| file.uri().to_string())
             .collect();
+        paste.bound_uris();
     }
     // A file list's icon is no image of the user's.
     if has_image
@@ -1560,64 +1563,153 @@ async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
 /// How much of the clipboard's `text/html` [`read_html`] reads at a time.
 const HTML_CHUNK: usize = 1 << 20;
 
+/// What a paste's read of the clipboard's `text/html` made ([`read_html`]).
+#[derive(Debug, PartialEq)]
+enum PastedHtml {
+    /// The HTML, within the limit.
+    Kept(String),
+    /// It was past the limit: dropped, and reported (`PasteDropped::html`).
+    TooLong,
+    /// None could be read.
+    Unread,
+}
+
 /// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
-/// Firefox writes it. `None` past `limit` UTF-16 code units
-/// ([`nsh_core::PasteEvent::HTML_LIMIT`]): it is read a chunk at a time and
-/// counted as it comes, so a longer one is dropped once its first `limit`
-/// units and a chunk are read, never read whole.
-async fn read_html(board: &gdk::Clipboard, limit: usize) -> Option<String> {
-    let (stream, _) = board
+/// Firefox writes it, within `limit` UTF-16 code units
+/// ([`nsh_core::PasteEvent::HTML_LIMIT`]). It is read a chunk at a time and
+/// its units counted as they come, as decoding will make them (invalid UTF-8
+/// included, a U+FFFD each), and no more than three bytes a unit are read:
+/// a longer one is dropped once its first `limit` units (or `3 × limit`
+/// bytes) and a chunk are read, never read whole.
+async fn read_html(board: &gdk::Clipboard, limit: usize) -> PastedHtml {
+    let Ok((stream, _)) = board
         .read_future(&["text/html"], glib::Priority::DEFAULT)
         .await
-        .ok()?;
+    else {
+        return PastedHtml::Unread;
+    };
+    read_html_stream(&stream, limit).await
+}
+
+/// [`read_html`] of the clipboard's `stream`.
+async fn read_html_stream(stream: &gio::InputStream, limit: usize) -> PastedHtml {
     let mut bytes = Vec::new();
     let mut units = HtmlUnits::default();
+    // A UTF-16 unit is at most three UTF-8 bytes, or two after a byte
+    // order mark.
+    let ceiling = limit.saturating_mul(3).saturating_add(2);
     loop {
-        let chunk = stream
+        let Ok(chunk) = stream
             .read_bytes_future(HTML_CHUNK, glib::Priority::DEFAULT)
             .await
-            .ok()?;
+        else {
+            return PastedHtml::Unread;
+        };
         if chunk.is_empty() {
             break;
         }
         bytes.extend_from_slice(&chunk);
-        if units.count(&bytes) > limit {
+        if bytes.len() > ceiling || units.count(&bytes) > limit {
             log::debug!("linux: pasted HTML over {limit} UTF-16 code units dropped");
-            return None;
+            return PastedHtml::TooLong;
         }
     }
+    if units.finish(&bytes) > limit {
+        return PastedHtml::TooLong;
+    }
     let html = decode_html(bytes);
-    // Invalid UTF-8 may decode to more units than were counted.
-    nsh_core::PasteEvent::flavor_fits(&html, limit).then_some(html)
+    // What the count promised, checked on what decoding made.
+    if nsh_core::PasteEvent::flavor_fits(&html, limit) {
+        PastedHtml::Kept(html)
+    } else {
+        PastedHtml::TooLong
+    }
 }
 
-/// The UTF-16 code units of the clipboard HTML read so far, as
-/// [`decode_html`] makes them, counted as it arrives: after a UTF-16 byte
-/// order mark, a unit every two bytes; else UTF-8, where each byte but a
-/// continuation byte starts a unit and a four-byte sequence's lead makes two
-/// (exact for valid UTF-8; invalid sequences may count fewer).
+/// The UTF-16 code units of the clipboard HTML read so far, exactly as
+/// [`decode_html`] makes them, counted as it arrives. After a UTF-16 byte
+/// order mark, a unit every two bytes. Else UTF-8 as `from_utf8_lossy` reads
+/// it: a unit per character (two past U+FFFF), and a U+FFFD for each
+/// maximal invalid sequence: a stray continuation byte, a byte no sequence
+/// starts with, or the start of a sequence that a wrong byte cuts short.
 #[derive(Default)]
 struct HtmlUnits {
     /// The bytes counted (UTF-8).
     counted: usize,
+    /// The units of what was counted, but the open sequence.
     units: usize,
+    /// The open sequence: the continuation bytes it still needs.
+    need: u8,
+    /// Whether it makes a character past U+FFFF (two units).
+    astral: bool,
+    /// The range its next byte must be in.
+    next: (u8, u8),
 }
 
 impl HtmlUnits {
-    /// The units in `bytes`, the HTML read so far (it only grows).
+    /// The units in `bytes`, the HTML read so far (it only grows), but a
+    /// sequence still open at its end.
     fn count(&mut self, bytes: &[u8]) -> usize {
         match bytes {
             // Too short to tell a byte order mark: nothing counted yet.
             [] | [_] => 0,
             [0xFF, 0xFE, rest @ ..] | [0xFE, 0xFF, rest @ ..] => rest.len() / 2,
             _ => {
-                let new = &bytes[self.counted..];
-                self.units += new.iter().filter(|&&b| b & 0xC0 != 0x80).count()
-                    + new.iter().filter(|&&b| (0xF0..=0xF4).contains(&b)).count();
+                for &b in &bytes[self.counted..] {
+                    self.byte(b);
+                }
                 self.counted = bytes.len();
                 self.units
             }
         }
+    }
+
+    /// The units in `bytes`, all of the HTML: a sequence still open at its
+    /// end is one U+FFFD.
+    fn finish(&mut self, bytes: &[u8]) -> usize {
+        let units = self.count(bytes);
+        match bytes {
+            [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => units,
+            // One byte: a character, or an invalid or cut sequence's U+FFFD.
+            [_] => 1,
+            _ => units + usize::from(self.need > 0),
+        }
+    }
+
+    fn byte(&mut self, b: u8) {
+        if self.need > 0 {
+            if (self.next.0..=self.next.1).contains(&b) {
+                self.need -= 1;
+                self.next = (0x80, 0xBF);
+                if self.need == 0 {
+                    self.units += if self.astral { 2 } else { 1 };
+                }
+                return;
+            }
+            // The sequence so far is one U+FFFD; `b` starts afresh.
+            self.units += 1;
+            self.need = 0;
+        }
+        let (need, astral, next) = match b {
+            0x00..=0x7F => {
+                self.units += 1;
+                return;
+            }
+            0xC2..=0xDF => (1, false, (0x80, 0xBF)),
+            0xE0 => (2, false, (0xA0, 0xBF)),
+            0xED => (2, false, (0x80, 0x9F)),
+            0xE1..=0xEF => (2, false, (0x80, 0xBF)),
+            0xF0 => (3, true, (0x90, 0xBF)),
+            0xF4 => (3, true, (0x80, 0x8F)),
+            0xF1..=0xF3 => (3, true, (0x80, 0xBF)),
+            // A continuation byte with no sequence open, or a byte no
+            // sequence starts with: one U+FFFD.
+            _ => {
+                self.units += 1;
+                return;
+            }
+        };
+        (self.need, self.astral, self.next) = (need, astral, next);
     }
 }
 
@@ -1875,13 +1967,13 @@ mod tests {
     }
 
     /// What [`read_html`] makes of a copy of `html` (its bytes as given)
-    /// with a limit of `limit` units.
-    fn html_read(html: &'static [u8], limit: usize) -> Option<String> {
+    /// with a limit of `limit` units: `None` when it was too long.
+    fn html_read(html: impl AsRef<[u8]>, limit: usize) -> Option<String> {
         let board = gdk::Display::default().unwrap().clipboard();
         board
             .set_content(Some(&gdk::ContentProvider::for_bytes(
                 "text/html",
-                &glib::Bytes::from_static(html),
+                &glib::Bytes::from(html.as_ref()),
             )))
             .unwrap();
         let read = Rc::new(RefCell::new(None));
@@ -1890,7 +1982,28 @@ mod tests {
             async move { *read.borrow_mut() = Some(read_html(&board, limit).await) }
         });
         assert!(crate::gtk_test::wait_until(|| read.borrow().is_some()));
-        read.take().unwrap()
+        match read.take().unwrap() {
+            PastedHtml::Kept(html) => Some(html),
+            PastedHtml::TooLong => None,
+            PastedHtml::Unread => panic!("the HTML was not read"),
+        }
+    }
+
+    /// What [`read_html_stream`] makes of `bytes` with a limit of `limit`
+    /// units, and how many of the bytes it read.
+    fn html_stream_read(bytes: Vec<u8>, limit: usize) -> (PastedHtml, i64) {
+        let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+        let read = Rc::new(RefCell::new(None));
+        glib::spawn_future_local({
+            let read = read.clone();
+            let stream = stream.clone();
+            async move { *read.borrow_mut() = Some(read_html_stream(stream.upcast_ref(), limit).await) }
+        });
+        let cx = glib::MainContext::default();
+        while read.borrow().is_none() {
+            cx.iteration(true);
+        }
+        (read.take().unwrap(), stream.tell())
     }
 
     /// Pasted HTML past the limit (UTF-16 code units, as the editor and the
@@ -1922,11 +2035,22 @@ mod tests {
             );
             assert_eq!(html_read(b"\xFF\xFE<\0b\0>\0\xE9\0!\0", 4), None);
             // Invalid UTF-8 decodes to more units than counted: checked again.
+            // Invalid UTF-8: a U+FFFD each stray continuation byte.
             assert_eq!(html_read(b"ab\x80\x80", 3), None);
             assert_eq!(
                 html_read(b"ab\x80\x80", 4).as_deref(),
                 Some("ab\u{FFFD}\u{FFFD}")
             );
+            // A copy that holds no HTML is no HTML, not a dropped one.
+            let board = gdk::Display::default().unwrap().clipboard();
+            board.set_text("only text");
+            let read = Rc::new(RefCell::new(None));
+            glib::spawn_future_local({
+                let read = read.clone();
+                async move { *read.borrow_mut() = Some(read_html(&board, 8).await) }
+            });
+            assert!(crate::gtk_test::wait_until(|| read.borrow().is_some()));
+            assert_eq!(read.take(), Some(PastedHtml::Unread));
         });
     }
 
@@ -1982,13 +2106,81 @@ mod tests {
                     "PASTE_BIG_HTML size={size} elapsed={:?} peak_grown={:.1}MB dropped={}",
                     started.elapsed(),
                     grown as f64 / 1e6,
-                    read.borrow().as_ref().unwrap().is_none()
+                    read.borrow().as_ref() == Some(&PastedHtml::TooLong)
                 );
-                assert_eq!(read.take().unwrap(), None);
+                assert_eq!(read.take(), Some(PastedHtml::TooLong));
                 assert!(grown < 2 * limit, "peak grew {grown} bytes");
                 board.set_content(None::<&gdk::ContentProvider>).unwrap();
             }
         });
+    }
+
+    /// Invalid UTF-8 cannot hide from the count (review round 2): a flood
+    /// of stray continuation bytes after `<p>` stops the read in its first
+    /// chunk, as valid text does, however long the copy.
+    #[test]
+    fn stray_continuation_bytes_stop_the_html_read() {
+        let mut units = HtmlUnits::default();
+        let mut flood = b"<p>".to_vec();
+        flood.extend(std::iter::repeat_n(0x80u8, 10));
+        assert_eq!(units.count(&flood), 13);
+        crate::gtk_test::run(|| {
+            let mut flood = b"<p>".to_vec();
+            flood.extend(std::iter::repeat_n(0x80u8, 8 * HTML_CHUNK));
+            let (read, at) = html_stream_read(flood, 8);
+            assert_eq!(read, PastedHtml::TooLong);
+            assert!(at <= HTML_CHUNK as i64, "read {at} bytes");
+            // Valid text far past the limit stops as soon.
+            let (read, at) = html_stream_read(vec![b'x'; 8 * HTML_CHUNK], 8);
+            assert_eq!(read, PastedHtml::TooLong);
+            assert!(at <= HTML_CHUNK as i64, "read {at} bytes");
+            // Within the limit: read to the end.
+            let (read, at) = html_stream_read("<p>é\u{80}".into(), 8);
+            assert_eq!(read, PastedHtml::Kept("<p>é\u{80}".into()));
+            assert_eq!(at, 7);
+        });
+    }
+
+    /// The count matches what decoding makes of any bytes, however they
+    /// arrive in chunks: a U+FFFD per maximal invalid sequence, as
+    /// `from_utf8_lossy` reads them.
+    #[test]
+    fn html_units_are_counted_as_decoding_makes_them() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Bytes that start, continue or break sequences, and plain ones.
+        const PICKS: [u8; 24] = [
+            b'a', b'<', 0x00, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF,
+            0xE0, 0xE1, 0xED, 0xEF, 0xF0, 0xF1, 0xF4, 0xF5, 0xFE, 0xFF,
+        ];
+        for case in 0..20_000 {
+            let len = (next() % 24) as usize;
+            let bytes: Vec<u8> = (0..len)
+                .map(|_| PICKS[(next() % PICKS.len() as u64) as usize])
+                .collect();
+            let expected = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+                (bytes.len() - 2) / 2
+            } else {
+                String::from_utf8_lossy(&bytes).encode_utf16().count()
+            };
+            let mut units = HtmlUnits::default();
+            let mut at = 0;
+            while at < bytes.len() {
+                at = (at + 1 + (next() % 4) as usize).min(bytes.len());
+                units.count(&bytes[..at]);
+            }
+            assert_eq!(units.finish(&bytes), expected, "case {case}: {bytes:02X?}");
+            assert_eq!(
+                decode_html(bytes.clone()).encode_utf16().count(),
+                expected,
+                "{bytes:02X?}"
+            );
+        }
     }
 
     /// A long copy is counted as it arrives, so the read stops a chunk past
@@ -2000,10 +2192,10 @@ mod tests {
         assert_eq!(units.count(&read), 3);
         read.extend_from_slice("é€😀".as_bytes());
         assert_eq!(units.count(&read), 3 + 1 + 1 + 2);
-        // A sequence cut between chunks counts once.
+        // A sequence cut between chunks counts once, when it ends.
         let euro = "€".as_bytes();
         read.push(euro[0]);
-        assert_eq!(units.count(&read), 8);
+        assert_eq!(units.count(&read), 7);
         read.extend_from_slice(&euro[1..]);
         assert_eq!(units.count(&read), 8);
         // UTF-16: a byte order mark decides, once two bytes are there.
