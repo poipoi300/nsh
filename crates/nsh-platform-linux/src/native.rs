@@ -51,6 +51,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::{image::AssetBase, surface::Surface, view::NshView};
 
 #[cfg(feature = "webview")]
+mod guest;
+#[cfg(feature = "webview")]
 mod web;
 #[cfg(feature = "webview")]
 mod web_scheme;
@@ -274,7 +276,7 @@ impl NativeState {
         self.hosts
             .borrow()
             .values()
-            .any(|h| matches!(h, Host::Web(_)))
+            .any(|h| matches!(h, Host::Web(_) | Host::Guest(_)))
     }
 
     /// Whether any web view is mounted: never without WebKitGTK.
@@ -296,6 +298,10 @@ enum Host {
     /// A web view; `None` until its first props make it.
     #[cfg(feature = "webview")]
     Web(Option<web::WebHost>),
+    /// A sandboxed guest (`nsh_core::guest`): a web view of its own, made
+    /// from the first props that carry the guest.
+    #[cfg(feature = "webview")]
+    Guest(guest::GuestHost),
     /// A web view's placeholder (kept by the view).
     #[cfg(not(feature = "webview"))]
     Web,
@@ -357,6 +363,15 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
             surface.native.hosts.borrow().get(&view.id()),
             Some(Host::Web(None))
         );
+        if unmade && let Some(config) = &p.guest {
+            // A guest never becomes a generic web view (its URL is only in
+            // the guest's config; the page's source stays empty).
+            let guest = guest::GuestHost::new(surface, view, config);
+            if let Some(host) = surface.native.hosts.borrow_mut().get_mut(&view.id()) {
+                *host = Host::Guest(guest);
+            }
+            return;
+        }
         if unmade {
             let web = web::WebHost::new(surface, view, p);
             if let Some(Host::Web(slot)) = surface.native.hosts.borrow_mut().get_mut(&view.id()) {
@@ -372,6 +387,9 @@ pub(crate) fn props(surface: &Rc<Surface>, view: &NshView, props: &NativeProps) 
         }
         #[cfg(feature = "webview")]
         (Some(Host::Web(Some(web))), NativeProps::WebView(p)) => web.set(view, p),
+        // A guest reads its config once, when it is made.
+        #[cfg(feature = "webview")]
+        (Some(Host::Guest(_)), NativeProps::WebView(_)) => {}
         // Nothing to configure on the placeholder.
         #[cfg(not(feature = "webview"))]
         (Some(Host::Web), NativeProps::WebView(_)) => {}
@@ -426,6 +444,17 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
             if let Some(mut component) = take_component(surface, view.id()) {
                 component.command(name, args);
                 put_component(surface, view.id(), component);
+            }
+        }
+        #[cfg(feature = "webview")]
+        Command::GuestPost { generation, data } => {
+            // Outside the hosts' borrow: WebKit may call back at once.
+            let target = match surface.native.hosts.borrow().get(&view.id()) {
+                Some(Host::Guest(guest)) => Some(guest.reply_target()),
+                _ => None,
+            };
+            if let Some((web, world, channel)) = target {
+                guest::post(&web, &world, &channel, *generation, data);
             }
         }
         #[cfg(feature = "webview")]

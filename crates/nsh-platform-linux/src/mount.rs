@@ -463,6 +463,7 @@ impl Mounter {
             | Command::StopLoading
             | Command::InjectJavaScript(_)
             | Command::PostMessage(_)
+            | Command::GuestPost { .. }
             | Command::Load(_)
             | Command::WebViewRequest(_)
             | Command::Seek(_)

@@ -92,3 +92,10 @@ nsh-testing = { workspace = true, features = ["agent"], optional = true }
 # 2.42: downloads (`WebKitDownload`), which the web view's destination
 # decisions use.
 webkit6 = { workspace = true, optional = true, features = ["v2_42"] }
+
+# Sandboxed guests in the real engine: opens a window, so it runs only with
+# NSH_GUEST_ENGINE=1 under a headless compositor of your own (its doc).
+[[test]]
+name = "guest_engine"
+harness = false
+required-features = ["webview"]
