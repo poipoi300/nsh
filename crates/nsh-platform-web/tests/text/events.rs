@@ -383,4 +383,20 @@ fn a_paste_reports_what_was_left_out() {
     let uris = paste(&json, &bytes);
     assert_eq!(uris.uris.len(), PasteEvent::URIS_LIMIT);
     assert_eq!(uris.dropped.uris, 4);
+
+    // A count the page reports at the most there is, then more left out
+    // here: as many as it holds, not a panic or a count back at zero.
+    let many: Vec<_> = (0..PasteEvent::FILES_LIMIT + 1)
+        .map(|i| json!({ "name": format!("{i}"), "type": "x", "size": 1 }))
+        .collect();
+    let (mut json, bytes) = pasted("", "", many.into(), &[7; PasteEvent::FILES_LIMIT + 1]);
+    json["uris"] = vec!["file:///a"; PasteEvent::URIS_LIMIT + 1].into();
+    json["dropped"] = json!({ "files": u64::MAX, "uris": u64::MAX });
+    let most = paste(&json, &bytes);
+    assert_eq!(most.files.len(), PasteEvent::FILES_LIMIT);
+    assert_eq!(most.uris.len(), PasteEvent::URIS_LIMIT);
+    assert_eq!(
+        (most.dropped.files, most.dropped.uris),
+        (usize::MAX, usize::MAX)
+    );
 }

@@ -38,8 +38,8 @@ pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteE
         reported
             .and_then(|d| d.get(k))
             .and_then(|v| v.as_u64())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(0)
+            // Past `usize` (4 Gi on wasm32): as many as it holds, never none.
+            .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
     };
     paste.dropped.text = flag("text");
     paste.dropped.html = flag("html");
@@ -77,7 +77,10 @@ pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteE
         file_bytes = file_bytes.saturating_add(part.len());
         if index >= PasteEvent::FILES_LIMIT || file_bytes > PasteEvent::FILE_BYTES_LIMIT {
             // This file and those after it: the page sent more than it may.
-            paste.dropped.files += files.map_or(0, Vec::len) - index;
+            paste.dropped.files = paste
+                .dropped
+                .files
+                .saturating_add(files.map_or(0, Vec::len) - index);
             break;
         }
         paste.files.push(nsh_core::PastedFile::new(
