@@ -2067,7 +2067,7 @@ mod tests {
     }
 
     /// At the real limit: HTML past it (`NSH_PASTE_HTML_BYTES` of them, one
-    /// unit past it by default) is dropped, and reading it raises the peak
+    /// unit past it by default; invalid UTF-8 with `NSH_PASTE_HTML_INVALID`) is dropped, and reading it raises the peak
     /// memory by less than twice the limit's bytes, however long the copy.
     /// Run alone (the peak is the process's), memory capped:
     /// `systemd-run --user --scope -p MemoryMax=6G <test binary>
@@ -2084,7 +2084,14 @@ mod tests {
                 .unwrap_or(limit + 1);
             {
                 let board = gdk::Display::default().unwrap().clipboard();
-                let html = glib::Bytes::from_owned(vec![b'x'; size]);
+                // `NSH_PASTE_HTML_INVALID=1`: `<p>` and stray continuation
+                // bytes, which decode to a U+FFFD each.
+                let mut html = vec![b'x'; size];
+                if std::env::var_os("NSH_PASTE_HTML_INVALID").is_some() {
+                    html[3..].fill(0x80);
+                    html[..3].copy_from_slice(b"<p>");
+                }
+                let html = glib::Bytes::from_owned(html);
                 board
                     .set_content(Some(&gdk::ContentProvider::for_bytes("text/html", &html)))
                     .unwrap();
