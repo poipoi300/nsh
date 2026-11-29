@@ -247,9 +247,18 @@ p.wasm = {
   nsh_alloc(len) { if (next + len > memory.buffer.byteLength) next = 8; const at = next; next += len + 8; return at; },
   nsh_dealloc() {},
   nsh_stop() {},
-  nsh_guest_load(id, g) { calls.push({ id, t: "load", g, at: performance.now() }); window.__onLoad?.(id, g); return -1; },
-  nsh_guest_message(id, g, flags, ptr, len) { calls.push({ id, t: "msg", g, flags, d: text(ptr, len) }); return -1; },
-  nsh_guest_unsupported(id) { calls.push({ id, t: "unsupported" }); return -1; },
+  // The engine's guest boundary: frames named "\\u0000nsh-guest <frame>" on the
+  // page's data entry point (anything else is the runtime's data).
+  nsh_data(np, nl, dp, dl, ok) {
+    const name = text(np, nl);
+    if (!name.startsWith("\\u0000nsh-guest ")) { calls.push({ t: "data", name, ok }); return -1; }
+    const [kind, id, g, flags] = name.slice(11).split(" ");
+    const view = Number(id);
+    if (kind === "load") { calls.push({ id: view, t: "load", g: Number(g), at: performance.now() }); window.__onLoad?.(view, Number(g)); }
+    else if (kind === "message") calls.push({ id: view, t: "msg", g: Number(g), flags: Number(flags), d: text(dp, dl) });
+    else if (kind === "unsupported") calls.push({ id: view, t: "unsupported" });
+    return -1;
+  },
 };
 p.call = (f) => f(p.wasm);
 const make = (id, url, top, shared = false, burst = 32, perSecond = 60) => {
@@ -705,7 +714,7 @@ test("guests in Chromium", { skip: !chromium, timeout: 240000 }, async (t) => {
       const out = await run("forwardloads");
       // Burst 2 at 1/s allows 4 in 2.3 s; only the valid messages of
       // reported documents get through, after their report.
-      assert.ok(out.loads <= 4, `nsh_guest_load calls in 2.3 s: ${out.loads} (burst 2, 1/s)`);
+      assert.ok(out.loads <= 4, `load frames in 2.3 s: ${out.loads} (burst 2, 1/s)`);
       assert.ok(out.messages <= out.loads, `${out.messages} messages for ${out.loads} reported documents`);
       assert.equal(out.early, 0, "no message before its document's load report");
       t.diagnostic(`forward loads: ${out.loads} load reports, ${out.messages} messages in 2.3 s, ${guestRequests("/forward-loads").length} documents`);
@@ -730,7 +739,7 @@ test("guests in Chromium", { skip: !chromium, timeout: 240000 }, async (t) => {
       const out = await run("selfnav");
       const navigations = guestRequests("/self-nav").length - before;
       assert.ok(navigations > 10, `the guest navigated (${navigations} documents)`);
-      assert.ok(out.loadsIn1200 <= 4, `loads reaching nsh_guest_load in 1.2 s: ${out.loadsIn1200} (burst 2, 1/s)`);
+      assert.ok(out.loadsIn1200 <= 4, `load frames in 1.2 s: ${out.loadsIn1200} (burst 2, 1/s)`);
     });
 
     await t.test("host clicks and focus moves are no guest activation", async () => {

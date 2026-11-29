@@ -5,12 +5,14 @@
 //! downloads), accepts messages only from the port it gave the current
 //! document, and binds replies to that port. The web attests no activation
 //! (the relay sees only the app page's) and takes no window messages (they
-//! name no document). This is the boundary the relay forwards to
-//! ([`crate::nsh_guest_message`], [`crate::nsh_guest_load`]): the core's
-//! ingress gate runs on the message's length before its bytes are read,
-//! nothing is queued for the engine unless it was admitted, and loads are
-//! paced by the channel's load bucket (a held-back one goes out from a
-//! later pump: [`due_loads`]).
+//! name no document). This is the boundary the relay forwards to. It has
+//! no FFI entry point of its own, so it adds no unchecked code: `nsh.js`
+//! hands each frame to the page's data entry point, [`crate::nsh_data`], under a name
+//! that starts with [`DATA`] ([`data`]). There the core's ingress gate runs
+//! on a message's length before its bytes are read, text that is not
+//! UTF-8 is dropped (never repaired), nothing is queued for the engine
+//! unless it was admitted, and loads are paced by the channel's load
+//! bucket (a held-back one goes out from a later pump: [`due_loads`]).
 
 use std::{cell::RefCell, sync::Arc, time::Duration};
 
@@ -34,12 +36,51 @@ thread_local! {
     static START: Instant = Instant::now();
 }
 
-/// Flags of a forwarded message (`nsh_guest_message`): the guest's frame
-/// had the focus.
+/// Flags of a forwarded message ([`data`]): the guest's frame had the
+/// focus.
 pub(crate) const FOCUSED: u32 = 1;
 
 fn now() -> Duration {
     START.with(|start| start.elapsed())
+}
+
+/// How a guest frame's name starts in [`crate::nsh_data`]. A name of the
+/// runtime's data (`nsh_core::runtime_data`, a file the page fetches)
+/// never starts with NUL.
+pub(crate) const DATA: &str = "\0nsh-guest ";
+
+/// A guest frame `nsh.js` handed over with [`crate::nsh_data`]: `frame` is
+/// its name after [`DATA`], `bytes` its data (not read unless the gate
+/// admits a message). The frames:
+///
+/// - `message <view> <generation> <flags>`: a port message, its text in
+///   `bytes` (UTF-8);
+/// - `load <view> <generation>`: the relay gave a newly loaded document its
+///   port;
+/// - `unsupported <view>`: `nsh.js` refused the guest before loading it.
+///
+/// Returns the view and the event to hand the engine.
+pub(crate) fn data(frame: &str, bytes: &[u8]) -> Option<(u32, EventPayload)> {
+    let fields: Vec<&str> = frame.split(' ').collect();
+    let view = |field: &str| field.parse::<u32>().ok();
+    let number = |field: &str| field.parse::<f64>().ok();
+    let (id, payload) = match fields.as_slice() {
+        ["message", id, g, flags] => {
+            let (id, raw, flags) = (view(id)?, number(g)?, flags.parse::<u32>().ok()?);
+            let text = || std::str::from_utf8(bytes).ok().map(str::to_owned);
+            (id, message(id, raw, flags, bytes.len(), text))
+        }
+        ["load", id, g] => {
+            let id = view(id)?;
+            (id, load(id, number(g)?))
+        }
+        ["unsupported", id] => {
+            let id = view(id)?;
+            (id, unsupported(id))
+        }
+        _ => return None,
+    };
+    Some((id, payload?))
 }
 
 /// View `id` shows the guest of `channel`.
@@ -69,7 +110,7 @@ fn generation(raw: f64) -> Option<GuestGeneration> {
 
 /// `nsh.js` refused view `id`'s guest before loading it: closed, and the
 /// event saying why.
-pub(crate) fn unsupported(id: u32) -> Option<EventPayload> {
+fn unsupported(id: u32) -> Option<EventPayload> {
     let channel = channel(id)?;
     if !channel.is_open() {
         return None;
@@ -99,7 +140,7 @@ fn settle(id: u32, verdict: GuestLoad, at: Duration) -> Option<EventPayload> {
 /// The relay of view `id` numbered a newly loaded document `raw`: it
 /// becomes current if it is newer, and its `Load` is handed on now if the
 /// load bucket allows (else from a later pump, [`due_loads`]).
-pub(crate) fn load(id: u32, raw: f64) -> Option<EventPayload> {
+fn load(id: u32, raw: f64) -> Option<EventPayload> {
     let channel = channel(id)?;
     let generation = generation(raw)?;
     if !channel.begin(generation) {
@@ -133,7 +174,7 @@ pub(crate) fn next_load() -> Option<Instant> {
 /// A message of `len` bytes the relay of view `id` forwarded from the port
 /// of document `raw`: checked by the gate before `text` reads it (`None`:
 /// not UTF-8, dropped), and the event to hand the engine once admitted.
-pub(crate) fn message(
+fn message(
     id: u32,
     raw: f64,
     flags: u32,

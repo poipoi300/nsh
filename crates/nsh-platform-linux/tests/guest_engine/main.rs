@@ -76,6 +76,7 @@ addEventListener("message", (e) => {
   if (e.data === "nsh-guest-port" && e.ports[0] && !port) {
     port = e.ports[0];
     port.onmessage = (m) => onHost(m.data);
+    report.size = innerWidth + "x" + innerHeight;
     port.postMessage({ kind: "report", report, nested });
     parent.postMessage(JSON.stringify({ kind: "window-hello" }), "*");
   } else if (e.source === document.getElementById("n").contentWindow) {
@@ -639,6 +640,13 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
             "scripts run in the guest",
             has(r#"scripts":"ran"#),
             report.clone(),
+        ),
+        (
+            // NSH's outer document has no style of its own (its CSP allows
+            // none): the relay lays it out through the CSSOM.
+            "the guest's frame fills its view (900 x 320)",
+            has(r#"size":"900x320"#),
+            String::new(),
         ),
         (
             "guest origin is opaque",

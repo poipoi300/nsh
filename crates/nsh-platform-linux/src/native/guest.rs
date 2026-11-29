@@ -5,8 +5,8 @@
 //! - **Its own ephemeral network session**: no cookies, storage or cache of
 //!   the app's (or of any other guest's), gone with the guest.
 //! - **A trusted outer document**: NSH loads an empty document of its own
-//!   (`about:blank`, a CSP allowing no script of its own and HTTP(S) frames
-//!   only) and NSH's relay (`nsh_core::guest::RELAY_SCRIPT`) runs as a user
+//!   (`about:blank`, a CSP allowing no script or style of its own and HTTP(S)
+//!   frames only) and NSH's relay (`nsh_core::guest::RELAY_SCRIPT`) runs as a user
 //!   script of the top frame in an **isolated script world** of this guest's.
 //!   The relay makes the guest's opaque sandboxed frame (never
 //!   `allow-same-origin`, popups, top navigation, modals or downloads).
@@ -100,11 +100,12 @@ pub(crate) fn relay_binds() -> u64 {
     RELAY_BINDS.load(Ordering::Relaxed)
 }
 
-/// NSH's outer document: no script of its own, HTTP(S) frames only.
+/// NSH's outer document: no script or style of its own, HTTP(S) frames
+/// only. Its layout is set by the relay's start ([`bootstrap`]) through the
+/// CSSOM, which the policy does not govern.
 const OUTER: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
-<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; frame-src http: https:; style-src 'unsafe-inline'\">\
-<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}\
-iframe{display:block;border:0;width:100%;height:100%}</style></head><body></body></html>";
+<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; frame-src http: https:\">\
+</head><body></body></html>";
 
 /// How a navigation the policy decides is treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,7 +376,7 @@ fn bootstrap(config: &GuestConfig) -> String {
         "credentialless": false,
     });
     format!(
-        "{RELAY_SCRIPT}\n(() => {{\n  const handler = window.webkit.messageHandlers.{HANDLER};\n  const host = {{ send(message) {{ handler.postMessage(message); }} }};\n  const frame = document.createElement(\"iframe\");\n  window.__nshGuest = nshGuestRelay(frame, {relay_config}, host);\n  document.body.append(frame);\n}})();"
+        "{RELAY_SCRIPT}\n(() => {{\n  const handler = window.webkit.messageHandlers.{HANDLER};\n  const host = {{ send(message) {{ handler.postMessage(message); }} }};\n  const frame = document.createElement(\"iframe\");\n  for (const el of [document.documentElement, document.body]) for (const [k, v] of [[\"margin\", \"0\"], [\"width\", \"100%\"], [\"height\", \"100%\"], [\"overflow\", \"hidden\"], [\"background\", \"transparent\"]]) el.style.setProperty(k, v);\n  for (const [k, v] of [[\"display\", \"block\"], [\"border\", \"0\"], [\"width\", \"100%\"], [\"height\", \"100%\"]]) frame.style.setProperty(k, v);\n  window.__nshGuest = nshGuestRelay(frame, {relay_config}, host);\n  document.body.append(frame);\n}})();"
     )
 }
 

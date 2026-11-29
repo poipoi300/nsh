@@ -986,7 +986,7 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   (`nshGuestRelay` in `web/nsh.js`, a checked copy of `nsh-core/src/guest_relay.js`; `op_guest`): sandbox
   `allow-scripts allow-forms` at most (never `allow-same-origin`, popups, top navigation, modals or downloads), no
   referrer, always `credentialless`: without it (`guestsIsolated()`, the environment's `sandboxedGuests`) the core
-  shows no guest and `op_guest` refuses one (`nsh_guest_unsupported`). Chromium keeps one credentialless store per
+  shows no guest and `op_guest` refuses one (an `unsupported` frame, below). Chromium keeps one credentialless store per
   page, so a guest that keeps its credentials to itself (not `GuestOptions::shared_credentials`) is the page's only
   one, ever (`claimGuestCredentials`, page-wide across players). The relay takes messages only from the `MessagePort`
   it gives each guest document at its load (`"nsh-guest-port"`, posted before any host work): window messages name no
@@ -1005,9 +1005,12 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   is due), so a self-navigation flood costs the host a closed port and a new `MessageChannel` per load and nothing
   more. It numbers documents as they load,
   measures focus (`document.activeElement` is the frame) but no activation (the page's is the app's too), takes a
-  token before it serializes or measures a message, caps its size, and hands its bytes to `nsh_guest_message`, where
-  the core's ingress gate runs on its length before it is read (invalid UTF-8 is dropped) or queued
-  (`src/guest.rs`). Loads go through the channel's load bucket; a held-back one is handed on from `pump`. Replies
+  token before it serializes or measures a message, caps its size, and hands it to the engine. The guest boundary has no FFI entry point of its own (no `unsafe`):
+  each frame (`message <view> <generation> <flags>` with the text, `load <view> <generation>`, `unsupported
+  <view>`) goes through the page's data entry point `nsh_data`, named `"\0nsh-guest "` and the frame (no runtime
+  data name starts with NUL), and `guest::data` takes it from the slice `nsh_data` already has: the core's ingress
+  gate runs on its length before it is read (invalid UTF-8 is dropped, never repaired) or queued (`src/guest.rs`;
+  `tests/guest` checks it on the host). Loads go through the channel's load bucket; a held-back one is handed on from `pump`. Replies
   (`GuestPost`) go only to the port of the document they name. `guest-browser.test.mjs` checks this in headless
   Chromium over the DevTools protocol (real clicks and keys, cookies per request, Site Isolation port races with a
   busy host, cross-site via `--host-resolver-rules`); `guest-relay.test.mjs` checks the relay's pacing and the URL it

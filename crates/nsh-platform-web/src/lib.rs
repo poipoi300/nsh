@@ -698,6 +698,16 @@ pub unsafe extern "C" fn nsh_data(
 ) -> f64 {
     // SAFETY: guaranteed by the caller.
     let (name, data) = unsafe { (string(name, name_len), bytes(ptr, len)) };
+    // A sandboxed guest's frame (`guest::DATA`): checked by the guest's
+    // gate on its length before its bytes are read.
+    if let Some(frame) = name.strip_prefix(guest::DATA) {
+        return match guest::data(frame, data) {
+            Some((id, payload)) => {
+                send(|app| app.control.dispatch_event(id, EventKind::Message, payload))
+            }
+            None => pump(),
+        };
+    }
     nsh_core::runtime_data::deliver(&name, (ok != 0).then(|| data.to_vec()));
     pump()
 }
@@ -1242,70 +1252,6 @@ pub unsafe extern "C" fn nsh_event(
         return pump();
     };
     send(|app| app.control.dispatch_event(id, kind, payload))
-}
-
-/// A message the guest relay of view `id` forwarded from the port of its
-/// document `generation`: `flags` ([`guest::FOCUSED`]) and its JSON text,
-/// UTF-8, at `ptr..ptr + len`. The guest's ingress gate runs on `len`
-/// before the bytes are read; nothing is queued for the engine unless it
-/// was admitted, and text that is not valid UTF-8 is dropped (never
-/// repaired: a repair could grow it past the cap the gate checked).
-///
-/// # Safety
-///
-/// Unless `len` is 0 (then `ptr` is not read), `ptr..ptr + len` must be one
-/// live allocation from [`nsh_alloc`], with all `len` bytes initialized
-/// (`nsh_alloc` hands out uninitialized memory: the caller writes them
-/// first, as `nsh.js` `withStrings` does), that stays allocated and that
-/// nothing writes while this call runs (the module is single-threaded:
-/// the caller frees it only after the call returns). The bytes need not
-/// be UTF-8.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nsh_guest_message(
-    id: u32,
-    generation: f64,
-    flags: u32,
-    ptr: *const u8,
-    len: usize,
-) -> f64 {
-    let payload = guest::message(id, generation, flags, len, || {
-        // SAFETY: the caller guarantees (# Safety above) that, for a
-        // non-zero `len`, `ptr..ptr + len` is one live `nsh_alloc`
-        // allocation of `len` initialized bytes that nothing mutates or
-        // frees during this call; `bytes` reads nothing for `len == 0`. The
-        // slice lives only inside this closure, which runs within the call,
-        // and is copied out before it returns.
-        std::str::from_utf8(unsafe { bytes(ptr, len) })
-            .ok()
-            .map(str::to_owned)
-    });
-    match payload {
-        Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
-        None => pump(),
-    }
-}
-
-/// `nsh.js` refused view `id`'s guest before loading it (the browser has
-/// no `credentialless` frames, or its credentials would be shared against
-/// its options, `GuestOptions::shared_credentials`): it reports
-/// `Unsupported`.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_guest_unsupported(id: u32) -> f64 {
-    match guest::unsupported(id) {
-        Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
-        None => pump(),
-    }
-}
-
-/// The guest relay of view `id` gave a newly loaded document its port and
-/// numbered it `generation`: its `Load` goes to the app now or, past the
-/// load bucket, from a later pump.
-#[unsafe(no_mangle)]
-pub extern "C" fn nsh_guest_load(id: u32, generation: f64) -> f64 {
-    match guest::load(id, generation) {
-        Some(payload) => send(|app| app.control.dispatch_event(id, EventKind::Message, payload)),
-        None => pump(),
-    }
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:

@@ -6811,8 +6811,10 @@ class Player {
    * view's frame as an opaque sandboxed `credentialless` document and
    * forwards only what comes from the port it gave the current document,
    * once that document said hello with that port's nonce, to the engine's
-   * guest boundary (`nsh_guest_message`, which checks it before anything is
-   * queued). Read once, when the view gets it.
+   * guest boundary. Each frame goes through the page's data entry point
+   * (`nsh_data`, the engine's `guest::data`) under a name that starts with
+   * NUL, which no runtime data name does: the engine checks a message's
+   * length before it reads its bytes. Read once, when the view gets it.
    */
   op_guest([, id, url, title, sandbox, allow, maxBytes, burst, perSecond, shared]) {
     const el = this.view(id);
@@ -6822,22 +6824,23 @@ class Player {
     el._port?.close();
     el._port = null;
     el._token = null;
+    // A frame for the engine's guest boundary: its name, and data.
+    const guestFrame = (name, data = new Uint8Array(0)) => this.call((w) =>
+      this.withStrings(["\0nsh-guest " + name, data], (np, nl, dp, dl) => w.nsh_data(np, nl, dp, dl, 1)));
     // Refused (`Unsupported`) without `credentialless` frames, or when its
     // credentials would be shared against its options.
-    const refuse = () => this.call((w) => w.nsh_guest_unsupported(id));
+    const refuse = () => guestFrame(`unsupported ${id}`);
     if (!guestsIsolated() || !claimGuestCredentials(shared === true)) return refuse();
     const config = { url, title, sandbox, allow, maxBytes, burst, perSecond, hostDocuments: false, credentialless: true };
     try {
       el._guest = nshGuestRelay(frame, config, {
         send: (message) => {
           if (message.t === "load") {
-            this.call((w) => w.nsh_guest_load(id, message.g));
+            guestFrame(`load ${id} ${message.g}`);
           } else if (message.t === "msg" && message.c === "port") {
             // The focus only: the web attests no activation, and takes no
             // window messages.
-            const flags = message.f ? 1 : 0;
-            this.call(() => this.withStrings([message.d], (ptr, len) =>
-              this.wasm.nsh_guest_message(id, message.g, flags, ptr, len)));
+            guestFrame(`message ${id} ${message.g} ${message.f ? 1 : 0}`, message.d);
           }
         },
       });
