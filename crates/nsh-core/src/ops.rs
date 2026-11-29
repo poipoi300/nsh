@@ -783,6 +783,37 @@ pub struct PasteEvent {
     /// Absolute `file:` URLs of local files copied in a file manager, in the
     /// platform's order (as [`EventPayload::FileDrop`]'s).
     pub uris: Vec<String>,
+    /// What the platform left out because it was past a limit: an app tells
+    /// the user (a paste too large), which an empty flavor alone cannot.
+    pub dropped: PasteDropped,
+}
+
+/// What a platform left out of a paste ([`PasteEvent::dropped`]), each part
+/// past its limit (`PasteEvent`'s `*_LIMIT`s).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PasteDropped {
+    /// The plain text was longer than [`PasteEvent::TEXT_LIMIT`]: `text` is
+    /// empty.
+    pub text: bool,
+    /// The HTML was longer than [`PasteEvent::HTML_LIMIT`]: `html` is
+    /// empty.
+    pub html: bool,
+    /// How many files were left out: those past [`PasteEvent::FILES_LIMIT`]
+    /// files or [`PasteEvent::FILE_BYTES_LIMIT`] bytes, from the first that
+    /// did not fit on.
+    pub files: usize,
+    /// How many `file:` URLs were left out: those past
+    /// [`PasteEvent::URIS_LIMIT`] URLs or [`PasteEvent::URI_UNITS_LIMIT`]
+    /// code units, from the first that did not fit on.
+    pub uris: usize,
+}
+
+impl PasteDropped {
+    /// Whether anything was left out.
+    pub fn any(&self) -> bool {
+        self.text || self.html || self.files > 0 || self.uris > 0
+    }
 }
 
 impl EventPayload {
@@ -824,6 +855,21 @@ impl PasteEvent {
     /// The native platforms read the text their own input pastes, unbounded.
     pub const TEXT_LIMIT: usize = Self::HTML_LIMIT;
 
+    /// The most files a paste carries on the web: an app's attachments
+    /// at once (T3's composer takes 100).
+    pub const FILES_LIMIT: usize = 100;
+
+    /// The most bytes a paste's files carry together on the web (80 MiB, as
+    /// T3's composer takes images): their sizes are read before their bytes.
+    pub const FILE_BYTES_LIMIT: usize = 80 * 1024 * 1024;
+
+    /// The most `file:` URLs a paste carries on the web and on Linux.
+    pub const URIS_LIMIT: usize = 10_000;
+
+    /// The most UTF-16 code units a paste's `file:` URLs carry together on
+    /// the web and on Linux (1 Mi).
+    pub const URI_UNITS_LIMIT: usize = 1 << 20;
+
     /// A paste of `text`, with no files.
     pub fn new(text: impl Into<String>) -> PasteEvent {
         PasteEvent {
@@ -843,12 +889,31 @@ impl PasteEvent {
             || (text.len() <= limit.saturating_mul(3) && units_within(text.encode_utf16(), limit))
     }
 
-    /// Whether it holds nothing.
+    /// Keeps the `file:` URLs within [`PasteEvent::URIS_LIMIT`] and
+    /// [`PasteEvent::URI_UNITS_LIMIT`], in order, from the first that does
+    /// not fit on counted in [`PasteDropped::uris`].
+    pub fn bound_uris(&mut self) {
+        let mut units = 0usize;
+        let kept = self
+            .uris
+            .iter()
+            .take(Self::URIS_LIMIT)
+            .take_while(|uri| {
+                units = units.saturating_add(uri.encode_utf16().count());
+                units <= Self::URI_UNITS_LIMIT
+            })
+            .count();
+        self.dropped.uris += self.uris.len() - kept;
+        self.uris.truncate(kept);
+    }
+
+    /// Whether it holds nothing (and left nothing out).
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
             && self.html.is_empty()
             && self.files.is_empty()
             && self.uris.is_empty()
+            && !self.dropped.any()
     }
 }
 
@@ -879,6 +944,28 @@ mod paste_tests {
         assert!(!fits("😀a", 2));
         // Over three bytes a code unit: too long, uncounted.
         assert!(!fits("abcdefghijklm", 4));
+    }
+
+    #[test]
+    fn pasted_uris_are_bounded_in_number_and_length() {
+        let with_uris = |uris: Vec<String>| PasteEvent {
+            uris,
+            ..PasteEvent::default()
+        };
+        let mut paste = with_uris(vec!["file:///a".to_owned(); PasteEvent::URIS_LIMIT + 5]);
+        paste.bound_uris();
+        assert_eq!(paste.uris.len(), PasteEvent::URIS_LIMIT);
+        assert_eq!(paste.dropped.uris, 5);
+        assert!(paste.dropped.any());
+        // Their length together: the URL that crosses it and those after.
+        let long = "x".repeat(PasteEvent::URI_UNITS_LIMIT / 2);
+        let mut paste = with_uris(vec![long.clone(), long.clone(), "y".into(), "z".into()]);
+        paste.bound_uris();
+        assert_eq!(paste.uris, [long.clone(), long]);
+        assert_eq!(paste.dropped.uris, 2);
+        let mut paste = with_uris(vec!["file:///a".into()]);
+        paste.bound_uris();
+        assert!(!paste.dropped.any() && paste.uris.len() == 1);
     }
 
     #[test]

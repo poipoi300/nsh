@@ -669,6 +669,8 @@ export interface PasteEvent {
   files: File[];
   /** `file:` URLs of local files copied in a file manager (as `onFileDrop`'s). */
   uris: string[];
+  /** What the platform left out, each part past its limit: the text or the HTML (then `""`), how many files and URLs. Tell the user the paste was too large. */
+  dropped: { text: boolean; html: boolean; files: number; uris: number };
 }
 
 /** A line of a laid-out text (in the text's content box). */

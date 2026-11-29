@@ -1378,6 +1378,12 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 uris.set(index, uri.as_str())?;
             }
             obj.set("uris", uris)?;
+            let dropped = rquickjs::Object::new(cx.clone())?;
+            dropped.set("text", paste.dropped.text)?;
+            dropped.set("html", paste.dropped.html)?;
+            dropped.set("files", paste.dropped.files as f64)?;
+            dropped.set("uris", paste.dropped.uris as f64)?;
+            obj.set("dropped", dropped)?;
         }
         // The core answers picks; JS never gets their files this way.
         EventPayload::Picked { id, .. } | EventPayload::FilesPicked { id, .. } => {
@@ -2407,16 +2413,22 @@ const report = (v) => text(String(v));
             0x89, b'P', b'N', b'G', 1, 2,
         ]));
         paste.uris.push("file:///tmp/a.txt".into());
+        paste.dropped.html = true;
+        paste.dropped.uris = 3;
         host.cx.with(|cx| {
             let value = payload_object(&cx, &EventPayload::Paste(Box::new(paste))).unwrap();
             cx.globals().set("pasted", value).unwrap();
             let summary: String = cx
                 .eval(
-                    "const f = pasted.files[0]; \
-                     `${pasted.text} ${f instanceof File} ${f.name} ${f.type} ${f.size} ${pasted.uris[0]}`",
+                    "const f = pasted.files[0]; const d = pasted.dropped; \
+                     `${pasted.text} ${f instanceof File} ${f.name} ${f.type} ${f.size} ${pasted.uris[0]} \
+                     ${d.text} ${d.html} ${d.files} ${d.uris}`",
                 )
                 .unwrap();
-            assert_eq!(summary, "hi true image.png image/png 6 file:///tmp/a.txt");
+            assert_eq!(
+                summary,
+                "hi true image.png image/png 6 file:///tmp/a.txt false true 0 3"
+            );
         });
     }
 

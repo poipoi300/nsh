@@ -136,6 +136,7 @@ pub use crate::element::{
     PanGesture,
     ParentElement,
     PasteBehavior,
+    PasteDropped,
     PasteEvent,
     PastedFile,
     Percentage,
