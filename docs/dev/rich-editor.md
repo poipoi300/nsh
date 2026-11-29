@@ -161,7 +161,7 @@ Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_o
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection;
 a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: first `handle_paste_event` with the platform's whole paste (its plain text and its HTML together, from one
 clipboard read, either empty when the clipboard held none; HTML longer than `PASTE_HTML_LIMIT`, 144,004,096 UTF-16
-code units, dropped, here and below; the HTML untrusted and unread by NSH), synchronously as the paste arrives, so
+code units, dropped, here and below, as the platforms drop it already where they read it (`PasteEvent::HTML_LIMIT`); the HTML untrusted and unread by NSH), synchronously as the paste arrives, so
 a plugin never pairs one paste's HTML with another's text; transactions it dispatches without an origin take `Paste`.
 Unless a plugin handles it: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries

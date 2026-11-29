@@ -809,6 +809,21 @@ impl EventPayload {
 }
 
 impl PasteEvent {
+    /// The longest [`PasteEvent::html`] a platform hands on, in UTF-16 code
+    /// units (as JavaScript's `length` counts them): longer HTML is dropped
+    /// where the platform reads it, before it is copied or decoded, and the
+    /// paste keeps its other flavors. Room for an attribute of 16,000,000
+    /// characters percent-encoded (up to nine characters each) and 4,096
+    /// characters of markup around it.
+    pub const HTML_LIMIT: usize = 16_000_000 * 9 + 4096;
+
+    /// The longest [`PasteEvent::text`] the web platform hands on, in
+    /// UTF-16 code units: the same room as [`PasteEvent::HTML_LIMIT`]. Its
+    /// 32-bit memory holds a paste twice (the bytes `nsh.js` copies in and
+    /// the text made of them), so a longer text is dropped in the page.
+    /// The native platforms read the text their own input pastes, unbounded.
+    pub const TEXT_LIMIT: usize = Self::HTML_LIMIT;
+
     /// A paste of `text`, with no files.
     pub fn new(text: impl Into<String>) -> PasteEvent {
         PasteEvent {
@@ -817,12 +832,65 @@ impl PasteEvent {
         }
     }
 
+    /// Whether a pasted flavor `text` is at most `limit` UTF-16 code units
+    /// long (as JavaScript's `length` counts them; [`PasteEvent::HTML_LIMIT`],
+    /// [`PasteEvent::TEXT_LIMIT`]). A UTF-8 string has no more code units
+    /// than bytes and at least a third as many: only between `limit` and
+    /// three times `limit` bytes are they counted, and no further than
+    /// `limit + 1`.
+    pub fn flavor_fits(text: &str, limit: usize) -> bool {
+        text.len() <= limit
+            || (text.len() <= limit.saturating_mul(3) && units_within(text.encode_utf16(), limit))
+    }
+
     /// Whether it holds nothing.
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
             && self.html.is_empty()
             && self.files.is_empty()
             && self.uris.is_empty()
+    }
+}
+
+/// Whether `units` yields at most `limit` items, taking at most `limit + 1`.
+fn units_within(mut units: impl Iterator<Item = u16>, limit: usize) -> bool {
+    units.nth(limit).is_none()
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::{PasteEvent, units_within};
+
+    #[test]
+    fn pasted_flavors_are_bounded_in_utf16_code_units() {
+        // 16,000,000 characters percent-encoded nine to a code unit, and
+        // 4,096 of markup around them.
+        assert_eq!(PasteEvent::HTML_LIMIT, 144_004_096);
+        assert_eq!(PasteEvent::TEXT_LIMIT, PasteEvent::HTML_LIMIT);
+        let fits = PasteEvent::flavor_fits;
+        assert!(fits("", 0));
+        assert!(fits("abcd", 4));
+        assert!(!fits("abcde", 4));
+        // Two code units of four bytes, three of six, an astral pair of two.
+        assert!(fits("éé", 2));
+        assert!(fits("€€", 2));
+        assert!(!fits("€€€", 2));
+        assert!(fits("😀", 2));
+        assert!(!fits("😀a", 2));
+        // Over three bytes a code unit: too long, uncounted.
+        assert!(!fits("abcdefghijklm", 4));
+    }
+
+    #[test]
+    fn pasted_flavors_are_counted_no_further_than_the_limit() {
+        let taken = std::cell::Cell::new(0);
+        let units = std::iter::repeat_n(0u16, 1_000).inspect(|_| taken.set(taken.get() + 1));
+        assert!(!units_within(units, 4));
+        assert_eq!(taken.get(), 5);
+        let taken = std::cell::Cell::new(0);
+        let units = std::iter::repeat_n(0u16, 4).inspect(|_| taken.set(taken.get() + 1));
+        assert!(units_within(units, 4));
+        assert_eq!(taken.get(), 4);
     }
 }
 

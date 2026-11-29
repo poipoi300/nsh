@@ -1307,7 +1307,7 @@ impl Rv {
             return;
         }
         let bounded;
-        let p = if utf16_fits(&p.html, PASTE_HTML_LIMIT) {
+        let p = if nsh_core::PasteEvent::flavor_fits(&p.html, PASTE_HTML_LIMIT) {
             p
         } else {
             log::debug!("RichEditor: pasted HTML over {PASTE_HTML_LIMIT} UTF-16 units dropped");
@@ -2620,13 +2620,6 @@ fn typed_pieces(text: &str, composed: bool) -> Vec<&str> {
         .collect()
 }
 
-/// Whether `text` is at most `limit` UTF-16 code units long (as
-/// JavaScript's `length` counts it), counted only past `limit` bytes: a
-/// UTF-8 string has no more code units than bytes.
-fn utf16_fits(text: &str, limit: usize) -> bool {
-    text.len() <= limit || text.encode_utf16().count() <= limit
-}
-
 /// `selection` widened to the whole sibling blocks it spans, when it spans
 /// more than one parent.
 fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
@@ -2655,19 +2648,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pasted_html_is_bounded_in_utf16_code_units() {
-        // 16,000,000 characters percent-encoded nine to a code unit, and
-        // 4,096 of markup around them.
-        assert_eq!(PASTE_HTML_LIMIT, 144_004_096);
-        assert!(utf16_fits("", 0));
-        assert!(utf16_fits("abcd", 4));
-        assert!(!utf16_fits("abcde", 4));
-        // Two code units of four bytes, three of six, an astral pair of two.
-        assert!(utf16_fits("éé", 2));
-        assert!(utf16_fits("€€", 2));
-        assert!(!utf16_fits("€€€", 2));
-        assert!(utf16_fits("😀", 2));
-        assert!(!utf16_fits("😀a", 2));
+    fn pasted_html_is_bounded_at_the_platforms_limit() {
+        assert_eq!(PASTE_HTML_LIMIT, nsh_core::PasteEvent::HTML_LIMIT);
     }
 
     #[test]
