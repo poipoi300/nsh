@@ -170,7 +170,9 @@ report nothing: the key being handled is kept until the main loop is idle, and `
 `onPaste` reads the clipboard when the user pastes (`system::read_pasted`), asynchronously, one flavor after the
 other (text, HTML as UTF-8 or UTF-16 with a byte order mark, files, an image): a read during which the clipboard
 changed (another app copied) is dropped and the new content read again, three times at most, so one paste's text and
-HTML always come from one copy; a read that ends after its input left the window reports nothing.
+HTML always come from one copy; a read that ends after its input left the window reports nothing. The HTML is read a
+megabyte at a time and its UTF-16 code units counted as it comes: past `PasteEvent::HTML_LIMIT` the read stops and the
+paste carries no HTML, so a huge copy costs the limit's bytes, never its own.
 
 ### Custom Rust views
 

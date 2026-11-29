@@ -1528,7 +1528,9 @@ async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
     let text = board.read_text_future().await.ok().flatten();
     let mut paste = nsh_core::PasteEvent::new(text.map(|t| t.to_string()).unwrap_or_default());
     if has_html {
-        paste.html = read_html(board).await.unwrap_or_default();
+        paste.html = read_html(board, nsh_core::PasteEvent::HTML_LIMIT)
+            .await
+            .unwrap_or_default();
     }
     if has_files
         && let Ok(value) = board
@@ -1555,31 +1557,77 @@ async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
     paste
 }
 
+/// How much of the clipboard's `text/html` [`read_html`] reads at a time.
+const HTML_CHUNK: usize = 1 << 20;
+
 /// The clipboard's `text/html`: UTF-8, or UTF-16 with a byte order mark as
-/// Firefox writes it.
-async fn read_html(board: &gdk::Clipboard) -> Option<String> {
+/// Firefox writes it. `None` past `limit` UTF-16 code units
+/// ([`nsh_core::PasteEvent::HTML_LIMIT`]): it is read a chunk at a time and
+/// counted as it comes, so a longer one is dropped once its first `limit`
+/// units and a chunk are read, never read whole.
+async fn read_html(board: &gdk::Clipboard, limit: usize) -> Option<String> {
     let (stream, _) = board
         .read_future(&["text/html"], glib::Priority::DEFAULT)
         .await
         .ok()?;
-    let out = gio::MemoryOutputStream::new_resizable();
-    out.splice_future(
-        &stream,
-        gio::OutputStreamSpliceFlags::CLOSE_SOURCE | gio::OutputStreamSpliceFlags::CLOSE_TARGET,
-        glib::Priority::DEFAULT,
-    )
-    .await
-    .ok()?;
-    let bytes = out.steal_as_bytes();
-    Some(decode_html(&bytes))
+    let mut bytes = Vec::new();
+    let mut units = HtmlUnits::default();
+    loop {
+        let chunk = stream
+            .read_bytes_future(HTML_CHUNK, glib::Priority::DEFAULT)
+            .await
+            .ok()?;
+        if chunk.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+        if units.count(&bytes) > limit {
+            log::debug!("linux: pasted HTML over {limit} UTF-16 code units dropped");
+            return None;
+        }
+    }
+    let html = decode_html(bytes);
+    // Invalid UTF-8 may decode to more units than were counted.
+    nsh_core::PasteEvent::flavor_fits(&html, limit).then_some(html)
 }
 
-/// Clipboard HTML bytes as text.
-fn decode_html(bytes: &[u8]) -> String {
-    match bytes {
+/// The UTF-16 code units of the clipboard HTML read so far, as
+/// [`decode_html`] makes them, counted as it arrives: after a UTF-16 byte
+/// order mark, a unit every two bytes; else UTF-8, where each byte but a
+/// continuation byte starts a unit and a four-byte sequence's lead makes two
+/// (exact for valid UTF-8; invalid sequences may count fewer).
+#[derive(Default)]
+struct HtmlUnits {
+    /// The bytes counted (UTF-8).
+    counted: usize,
+    units: usize,
+}
+
+impl HtmlUnits {
+    /// The units in `bytes`, the HTML read so far (it only grows).
+    fn count(&mut self, bytes: &[u8]) -> usize {
+        match bytes {
+            // Too short to tell a byte order mark: nothing counted yet.
+            [] | [_] => 0,
+            [0xFF, 0xFE, rest @ ..] | [0xFE, 0xFF, rest @ ..] => rest.len() / 2,
+            _ => {
+                let new = &bytes[self.counted..];
+                self.units += new.iter().filter(|&&b| b & 0xC0 != 0x80).count()
+                    + new.iter().filter(|&&b| (0xF0..=0xF4).contains(&b)).count();
+                self.counted = bytes.len();
+                self.units
+            }
+        }
+    }
+}
+
+/// Clipboard HTML bytes as text (UTF-8 kept in place when valid).
+fn decode_html(bytes: Vec<u8>) -> String {
+    match bytes.as_slice() {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        _ => String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
     }
 }
 
@@ -1824,6 +1872,144 @@ mod tests {
             assert!(!crate::gtk_test::wait_until(|| !read.borrow().is_empty()));
             window.destroy();
         });
+    }
+
+    /// What [`read_html`] makes of a copy of `html` (its bytes as given)
+    /// with a limit of `limit` units.
+    fn html_read(html: &'static [u8], limit: usize) -> Option<String> {
+        let board = gdk::Display::default().unwrap().clipboard();
+        board
+            .set_content(Some(&gdk::ContentProvider::for_bytes(
+                "text/html",
+                &glib::Bytes::from_static(html),
+            )))
+            .unwrap();
+        let read = Rc::new(RefCell::new(None));
+        glib::spawn_future_local({
+            let read = read.clone();
+            async move { *read.borrow_mut() = Some(read_html(&board, limit).await) }
+        });
+        assert!(crate::gtk_test::wait_until(|| read.borrow().is_some()));
+        read.take().unwrap()
+    }
+
+    /// Pasted HTML past the limit (UTF-16 code units, as the editor and the
+    /// web count them) is dropped where the clipboard is read.
+    #[test]
+    fn pasted_html_past_its_limit_is_dropped_as_it_is_read() {
+        crate::gtk_test::run(|| {
+            assert_eq!(
+                html_read(b"<b>1234</b>", 11).as_deref(),
+                Some("<b>1234</b>")
+            );
+            assert_eq!(html_read(b"<b>12345</b>", 11), None);
+            // Units, not bytes: eight 3-byte euros fit 8, nine do not; an
+            // astral character is two.
+            assert_eq!(
+                html_read("€€€€€€€€".as_bytes(), 8).as_deref(),
+                Some("€€€€€€€€")
+            );
+            assert_eq!(html_read("€€€€€€€€€".as_bytes(), 8), None);
+            assert_eq!(
+                html_read("😀😀😀😀".as_bytes(), 8).as_deref(),
+                Some("😀😀😀😀")
+            );
+            assert_eq!(html_read("😀😀😀😀a".as_bytes(), 8), None);
+            // UTF-16 with a byte order mark: a unit per two bytes.
+            assert_eq!(
+                html_read(b"\xFF\xFE<\0b\0>\0\xE9\0", 4).as_deref(),
+                Some("<b>é")
+            );
+            assert_eq!(html_read(b"\xFF\xFE<\0b\0>\0\xE9\0!\0", 4), None);
+            // Invalid UTF-8 decodes to more units than counted: checked again.
+            assert_eq!(html_read(b"ab\x80\x80", 3), None);
+            assert_eq!(
+                html_read(b"ab\x80\x80", 4).as_deref(),
+                Some("ab\u{FFFD}\u{FFFD}")
+            );
+        });
+    }
+
+    /// The process's peak resident memory, in bytes (`VmHWM`).
+    fn peak_memory() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            * 1024
+    }
+
+    /// At the real limit: HTML past it (`NSH_PASTE_HTML_BYTES` of them, one
+    /// unit past it by default) is dropped, and reading it raises the peak
+    /// memory by less than twice the limit's bytes, however long the copy.
+    /// Run alone (the peak is the process's), memory capped:
+    /// `systemd-run --user --scope -p MemoryMax=6G <test binary>
+    /// system::tests::pasted_html_far_past_the_limit --ignored`.
+    #[test]
+    #[ignore = "stress: copies of hundreds of megabytes"]
+    fn pasted_html_far_past_the_limit_is_read_only_to_it() {
+        crate::gtk_test::run(|| {
+            let limit = nsh_core::PasteEvent::HTML_LIMIT;
+            // One size a process: the peak is the process's.
+            let size = std::env::var("NSH_PASTE_HTML_BYTES")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(limit + 1);
+            {
+                let board = gdk::Display::default().unwrap().clipboard();
+                let html = glib::Bytes::from_owned(vec![b'x'; size]);
+                board
+                    .set_content(Some(&gdk::ContentProvider::for_bytes("text/html", &html)))
+                    .unwrap();
+                drop(html);
+                let before = peak_memory();
+                let started = std::time::Instant::now();
+                let read = Rc::new(RefCell::new(None));
+                glib::spawn_future_local({
+                    let read = read.clone();
+                    let board = board.clone();
+                    async move { *read.borrow_mut() = Some(read_html(&board, limit).await) }
+                });
+                let cx = glib::MainContext::default();
+                while read.borrow().is_none() {
+                    cx.iteration(true);
+                }
+                let grown = peak_memory().saturating_sub(before);
+                println!(
+                    "PASTE_BIG_HTML size={size} elapsed={:?} peak_grown={:.1}MB dropped={}",
+                    started.elapsed(),
+                    grown as f64 / 1e6,
+                    read.borrow().as_ref().unwrap().is_none()
+                );
+                assert_eq!(read.take().unwrap(), None);
+                assert!(grown < 2 * limit, "peak grew {grown} bytes");
+                board.set_content(None::<&gdk::ContentProvider>).unwrap();
+            }
+        });
+    }
+
+    /// A long copy is counted as it arrives, so the read stops a chunk past
+    /// the limit, however long the copy.
+    #[test]
+    fn pasted_html_is_counted_as_it_arrives() {
+        let mut units = HtmlUnits::default();
+        let mut read = b"<p>".to_vec();
+        assert_eq!(units.count(&read), 3);
+        read.extend_from_slice("é€😀".as_bytes());
+        assert_eq!(units.count(&read), 3 + 1 + 1 + 2);
+        // A sequence cut between chunks counts once.
+        let euro = "€".as_bytes();
+        read.push(euro[0]);
+        assert_eq!(units.count(&read), 8);
+        read.extend_from_slice(&euro[1..]);
+        assert_eq!(units.count(&read), 8);
+        // UTF-16: a byte order mark decides, once two bytes are there.
+        let mut units = HtmlUnits::default();
+        assert_eq!(units.count(&[0xFF]), 0);
+        assert_eq!(units.count(&[0xFF, 0xFE, b'<', 0, b'b']), 1);
     }
 
     #[test]
