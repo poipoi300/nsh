@@ -20,8 +20,8 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
-    RichEditorSelection,
+    PASTE_HTML_LIMIT, RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles,
+    RichEditorProps, RichEditorSelection,
     geometry::{DOC, Geometry, Hit},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
@@ -1281,17 +1281,15 @@ impl Rv {
         set_clipboard_item(item);
     }
 
-    /// A paste of `text` and, when the clipboard had it, the same content as
-    /// `html` (ProseMirror's order): HTML goes through the plugins'
-    /// `transform_pasted_html` and the clipboard parser (the schema's parse
-    /// rules), plain text through `transform_pasted_text` and
-    /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
-    /// or a replace of the selection. Into code, the plain text is pasted
-    /// as it is; HTML that parses to nothing falls back to the text.
-    /// A paste: files go to the app (`onPasteFiles`), text and HTML into
-    /// the document.
+    /// A paste: files go to the app (`onPasteFiles`); text and HTML to the
+    /// plugins' `handle_paste_event`, both together, then, unless one
+    /// handled them, into the document. HTML over [`PASTE_HTML_LIMIT`] is
+    /// dropped before either sees it.
     pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
-        if self.editable() && (!p.files.is_empty() || !p.uris.is_empty()) {
+        if !self.editable() {
+            return;
+        }
+        if !p.files.is_empty() || !p.uris.is_empty() {
             let files = p
                 .files
                 .iter()
@@ -1308,10 +1306,53 @@ impl Rv {
                 }));
             return;
         }
+        let bounded;
+        let p = if utf16_fits(&p.html, PASTE_HTML_LIMIT) {
+            p
+        } else {
+            log::debug!("RichEditor: pasted HTML over {PASTE_HTML_LIMIT} UTF-16 units dropped");
+            // Files and URIs went to `onPasteFiles` above.
+            bounded = nsh_core::PasteEvent::new(p.text.clone());
+            &bounded
+        };
+        if p.text.is_empty() && p.html.is_empty() {
+            return;
+        }
+        let state = self.session.state();
+        let mut trs = Vec::new();
+        let handled = state
+            .plugins()
+            .iter()
+            .any(|plugin| plugin.handle_paste_event(&state, p, &mut |tr| trs.push(tr)));
+        if handled {
+            for mut tr in trs {
+                if tr.origin().is_none() {
+                    tr.set_origin(TransactionOrigin::Paste);
+                }
+                if tr.get_meta("paste").is_none() {
+                    tr.set_meta("paste", Value::Bool(true));
+                }
+                self.dispatch(tr);
+            }
+            self.empty_sink();
+            return;
+        }
+        // What a plugin that passed dispatched still applies, as the other
+        // hooks' (`some_hook`).
+        for tr in trs {
+            self.dispatch(tr);
+        }
         self.paste(&p.text, &p.html);
     }
 
-    pub(crate) fn paste(&self, text: &str, html: &str) {
+    /// A paste of `text` and, when the clipboard had it, the same content as
+    /// `html` (ProseMirror's order): HTML goes through the plugins'
+    /// `transform_pasted_html` and the clipboard parser (the schema's parse
+    /// rules), plain text through `transform_pasted_text` and
+    /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
+    /// or a replace of the selection. Into code, the plain text is pasted
+    /// as it is; HTML that parses to nothing falls back to the text.
+    fn paste(&self, text: &str, html: &str) {
         if !self.editable() || (text.is_empty() && html.is_empty()) {
             return;
         }
@@ -2579,6 +2620,13 @@ fn typed_pieces(text: &str, composed: bool) -> Vec<&str> {
         .collect()
 }
 
+/// Whether `text` is at most `limit` UTF-16 code units long (as
+/// JavaScript's `length` counts it), counted only past `limit` bytes: a
+/// UTF-8 string has no more code units than bytes.
+fn utf16_fits(text: &str, limit: usize) -> bool {
+    text.len() <= limit || text.encode_utf16().count() <= limit
+}
+
 /// `selection` widened to the whole sibling blocks it spans, when it spans
 /// more than one parent.
 fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
@@ -2605,6 +2653,22 @@ fn blocks_selection(doc: &Node, selection: &Selection) -> Option<Selection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_html_is_bounded_in_utf16_code_units() {
+        // 16,000,000 characters percent-encoded nine to a code unit, and
+        // 4,096 of markup around them.
+        assert_eq!(PASTE_HTML_LIMIT, 144_004_096);
+        assert!(utf16_fits("", 0));
+        assert!(utf16_fits("abcd", 4));
+        assert!(!utf16_fits("abcde", 4));
+        // Two code units of four bytes, three of six, an astral pair of two.
+        assert!(utf16_fits("éé", 2));
+        assert!(utf16_fits("€€", 2));
+        assert!(!utf16_fits("€€€", 2));
+        assert!(utf16_fits("😀", 2));
+        assert!(!utf16_fits("😀a", 2));
+    }
 
     #[test]
     fn coalesced_typing_goes_in_character_by_character() {

@@ -44,6 +44,13 @@ pub use self::{
 };
 use crate::rich_editor::state::EditorState;
 
+/// The longest pasted HTML a `RichEditor` hands to its plugins and its
+/// parser, in UTF-16 code units (as JavaScript's `length` counts them):
+/// longer HTML is dropped from the paste, which keeps its plain text. Room
+/// for an attribute of 16,000,000 characters percent-encoded (up to nine
+/// characters each) and 4,096 characters of markup around it.
+pub const PASTE_HTML_LIMIT: usize = 16_000_000 * 9 + 4096;
+
 /// A rich text editor over a document the schema defines.
 #[derive(Clone, Copy, PartialEq, Props)]
 pub struct RichEditorProps {

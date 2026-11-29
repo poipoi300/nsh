@@ -224,6 +224,27 @@ pub trait PluginSpec: Send + Sync {
         false
     }
 
+    /// Handles a paste as the platform delivered it, before the view picks
+    /// its HTML or its plain text to parse; `true` when it did (the view
+    /// then parses and inserts nothing). Asked in plugin order, on the
+    /// editor's thread as the paste arrives, in an editable editor, for a
+    /// paste of text or HTML (files and `file:` URLs go to `onPasteFiles`
+    /// instead): both flavors of one paste together, the one the clipboard
+    /// did not hold empty, HTML longer than
+    /// [`PASTE_HTML_LIMIT`](crate::rich_editor::view::PASTE_HTML_LIMIT)
+    /// empty. The HTML is what the clipboard held, unread by NSH: it is
+    /// untrusted. What it dispatches without an origin of its own takes
+    /// origin `Paste` and the meta `paste`, as the view's own paste.
+    fn handle_paste_event(
+        &self,
+        state: &EditorState,
+        event: &nsh_core::PasteEvent,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        let _ = (state, event, dispatch);
+        false
+    }
+
     /// Handles a key press that types a character (after
     /// [`PluginSpec::handle_key_down`] passed on it); `true` when it did.
     fn handle_key_press(

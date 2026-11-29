@@ -80,8 +80,8 @@ created. Its hooks:
 - `append_transaction`: after a transaction (or a round of them) applies, each plugin in order may return one more,
   seeing only the transactions it has not seen. Rounds repeat until no plugin appends; more than 64 rounds is
   `StateError::AppendLoop`, so two plugins answering each other cannot hang the editor.
-- Events: `handle_key_down`, `handle_text_input`, `handle_paste` are asked in plugin order and the first that returns
-  `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
+- Events: `handle_key_down`, `handle_text_input`, `handle_paste_event`, `handle_paste` are asked in plugin order and
+  the first that returns `true` consumes the event; the view's default handling runs only when none does. Keymaps and input rules are plugins
   of this kind, so their order in the plugin list is their priority.
 - `decorations`: inline, widget and node decorations the view draws without changing the document.
 - `view_created` / `view_updated` / `view_destroyed`: the plugin's part of a view's life.
@@ -159,7 +159,11 @@ in a terminal, it blurs the editor, so the focus can leave it (Escape stays boun
 suggestion's).
 Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_on` per ancestor, then
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection;
-a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: HTML through `transform_pasted_html` and the
+a drag extends through `create_selection_between`, and past the viewport's top or bottom it scrolls the view on a timer (the code `Editor`'s `AutoScroll` and `edge_speed`) and extends again at each step. Paste: first `handle_paste_event` with the platform's whole paste (its plain text and its HTML together, from one
+clipboard read, either empty when the clipboard held none; HTML longer than `PASTE_HTML_LIMIT`, 144,004,096 UTF-16
+code units, dropped, here and below; the HTML untrusted and unread by NSH), synchronously as the paste arrives, so
+a plugin never pairs one paste's HTML with another's text; transactions it dispatches without an origin take `Paste`.
+Unless a plugin handles it: HTML through `transform_pasted_html` and the
 `clipboard_parser` (else the schema's), read by `DomParser::parse_from_clipboard`: HTML an editor copied carries
 `data-pm-slice` and comes back as the copied slice (its open depths, its whitespace, wrapped in its context again),
 other HTML is fitted to the selection (`parse_with_context`); else text through `transform_pasted_text`,
