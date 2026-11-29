@@ -23,11 +23,17 @@ const chromium = [process.env.CHROME, "chromium", "chromium-browser", "google-ch
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // The guest's half of the protocol: take the first "nsh-guest-port" from the
-// parent, answer through it.
+// parent, say hello with the nonce NSH put in the URL's fragment, then
+// answer through it.
 const TAKE_PORT = `
 let port;
+const nonce = new URLSearchParams(location.hash.slice(1)).get("nsh-guest");
 const onPort = (f) => addEventListener("message", (e) => {
-  if (e.data === "nsh-guest-port" && e.ports[0] && !port && e.source === parent) { port = e.ports[0]; f(port); }
+  if (e.data === "nsh-guest-port" && e.ports[0] && !port && e.source === parent) {
+    port = e.ports[0];
+    port.postMessage({ nshGuestHello: nonce });
+    f(port);
+  }
 });`;
 
 const GUEST_A = `<!doctype html><meta charset="utf-8"><title>guest A</title>
@@ -46,7 +52,7 @@ document.body.click();
 onPort((port) => {
   port.onmessage = (m) => {
     if (m.data.kind === "ping") port.postMessage({ kind: "pong" });
-    if (m.data.kind === "navigate") { port.postMessage({ kind: "about-to-navigate" }); location.href = "/b?slow=1"; }
+    if (m.data.kind === "navigate") { port.postMessage({ kind: "about-to-navigate" }); location.href = "/b?slow=1" + location.hash; }
     if (m.data.kind === "late") port.postMessage({ kind: "got-late" });
   };
   port.postMessage({ kind: "report", report });
@@ -73,7 +79,7 @@ onPort((port) => {
 });
 </script>`;
 // Ticks on its port, so focus and activation are measured over time.
-const TICK = `<!doctype html><title>tick</title><body style="margin:0;height:100vh;background:#cde"><script>${TAKE_PORT}
+const TICK = `<!doctype html><title>tick</title><body style="margin:0;height:100vh;background:#cde"><button>in the guest</button><script>${TAKE_PORT}
 onPort((port) => setInterval(() => port.postMessage({ kind: "tick", own: navigator.userActivation.isActive }), 50));
 </script>`;
 // Navigates to a document whose load never finishes (HIGH-2).
@@ -87,6 +93,30 @@ const HANG_DOC = `<!doctype html><title>hang-doc</title><script>${TAKE_PORT}
 onPort((port) => port.postMessage({ kind: "hang-doc-port" }));
 setInterval(() => parent.postMessage(JSON.stringify({ kind: "forged" }), "*"), 50);
 </script><img src="/hang">`;
+// R2-HIGH-1: A navigates away as soon as it loaded; B (no nonce) never
+// finishes loading and tries to use whatever port reaches it.
+const RACE_A = `<!doctype html><title>race A</title><script>
+addEventListener("load", () => queueMicrotask(() => { location.href = "/race-b"; }));
+</script>`;
+const RACE_B = `<!doctype html><title>race B</title><script>
+addEventListener("message", (e) => {
+  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
+  const port = e.ports[0];
+  port.onmessage = (m) => port.postMessage({ kind: "STOLEN_REPLY", got: m.data });
+  port.postMessage({ nshGuestHello: "guessed" });
+  port.postMessage({ kind: "STOLEN_PORT" });
+});
+</script><img src="/hang">`;
+// R2-MEDIUM-2: a guest that replaces itself as soon as each document loads.
+const SELF_NAV = `<!doctype html><title>self-nav</title><script>
+addEventListener("load", () => {
+  const n = Number(new URLSearchParams(location.search).get("n")) || 0;
+  if (n < 60) location.replace("/self-nav?n=" + (n + 1) + location.hash);
+});
+</script>`;
+const ECHO = `<!doctype html><title>echo</title><script>${TAKE_PORT}
+onPort((port) => { port.onmessage = (m) => port.postMessage({ kind: "echo", got: m.data }); });
+</script>`;
 const COOKIE = `<!doctype html><title>cookie</title><script>${TAKE_PORT}
 onPort((port) => port.postMessage({ kind: "ready" }));
 </script>`;
@@ -127,17 +157,17 @@ p.wasm = {
   nsh_alloc(len) { if (next + len > memory.buffer.byteLength) next = 8; const at = next; next += len + 8; return at; },
   nsh_dealloc() {},
   nsh_stop() {},
-  nsh_guest_load(id, g) { calls.push({ id, t: "load", g }); return -1; },
+  nsh_guest_load(id, g) { calls.push({ id, t: "load", g, at: performance.now() }); window.__onLoad?.(id, g); return -1; },
   nsh_guest_message(id, g, flags, ptr, len) { calls.push({ id, t: "msg", g, flags, d: text(ptr, len) }); return -1; },
   nsh_guest_unsupported(id) { calls.push({ id, t: "unsupported" }); return -1; },
 };
 p.call = (f) => f(p.wasm);
-const make = (id, url, top, shared = false) => {
+const make = (id, url, top, shared = false, burst = 32, perSecond = 60) => {
   p.op_c([, id, "web"]);
   const el = p.view(id);
   el.style.cssText = "position:absolute;left:0;top:" + top + "px;width:400px;height:180px";
   p.root.append(el);
-  p.op_guest([, id, url, "Guest " + id, "allow-scripts allow-forms", "", 262144, 32, 60, shared]);
+  p.op_guest([, id, url, "Guest " + id, "allow-scripts allow-forms", "", 262144, burst, perSecond, shared]);
   return el;
 };
 const until = async (f) => { for (let i = 0; i < 400; i++) { const v = f(); if (v) return v; await pause(25); } return null; };
@@ -192,6 +222,33 @@ const cases = {
     await until(() => found(2, "obj"));
     await pause(1500);
   },
+  async race() {
+    // The host is busy as a document loads (a frame's work, 40 ms), and
+    // replies to it at once.
+    window.__onLoad = (id, g) => {
+      const until = performance.now() + 40;
+      while (performance.now() < until) { /* busy */ }
+      out.steps["post" + id] = p.view(id)._guest.post(g, '{"secret":"ONLY_FOR_DOC_A"}');
+    };
+    for (const id of [2, 3, 4]) {
+      make(id, "/race-a?trial=" + id, 60, true);
+      await pause(1500);
+      p.op_d([, id]);
+    }
+  },
+  async early() {
+    // A reply at the Load, before the document's hello: it waits for it.
+    window.__onLoad = (id, g) => {
+      out.steps.early = p.view(id)._guest.post(g, '{"early":true}');
+    };
+    make(2, "/echo", 60, true);
+    await until(() => found(2, "echo"));
+  },
+  async selfnav() {
+    make(2, "/self-nav?n=0", 60, true, 2, 1);
+    await pause(1200);
+    out.loadsIn1200 = calls.filter((c) => c.t === "load").length;
+  },
   async hang() {
     make(2, "/hang-nav", 60);
     const ready = await until(() => found(2, "ready"));
@@ -218,7 +275,7 @@ async function launch() {
   const dir = await mkdtemp(join(tmpdir(), "nsh-guest-browser-"));
   const child = spawn(chromium, ["--headless", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
     "--mute-audio", "--no-first-run", "--no-default-browser-check", `--user-data-dir=${join(dir, "profile")}`,
-    "--remote-debugging-port=0", "--window-size=800,800", "about:blank"], { stdio: "ignore" });
+    "--remote-debugging-port=0", "--site-per-process", "--window-size=800,800", "about:blank"], { stdio: "ignore" });
   let endpoint;
   for (let i = 0; i < 400 && !endpoint; i++) {
     try {
@@ -295,6 +352,7 @@ async function fixtures(nsh) {
     const body = {
       "/host.html": host(nsh), "/a": GUEST_A, "/nested": NESTED, "/b": GUEST_B, "/s": SIBLING, "/tick": TICK,
       "/hang-nav": HANG_NAV, "/hang-doc": HANG_DOC, "/c1": COOKIE, "/c2": COOKIE, "/c3": COOKIE, "/objects": OBJECT_FLOOD,
+      "/race-a": RACE_A, "/echo": ECHO, "/race-b": RACE_B, "/self-nav": SELF_NAV,
     }[route];
     const name = route === "/host.html" ? "host" : route.slice(1).replace(/[^a-z0-9]/g, "") || "root";
     const reply = () => {
@@ -409,6 +467,28 @@ test("guests in Chromium", { skip: !chromium, timeout: 240000 }, async (t) => {
       const forged = out.calls.filter((c) => c.t === "msg" && kind(c) === "forged");
       assert.deepEqual(forged, [], "nothing of the next document is credited to the previous one");
       assert.ok(!out.calls.some((c) => c.t === "load" && c.g > 1), "the hanging document was never numbered");
+    });
+
+    await t.test("a document gets only a port minted for itself (Site Isolation port race)", async () => {
+      const out = await run("race");
+      assert.equal(guestRequests("/race-b").length, 3, "each trial's first document navigated away at once");
+      const stolen = out.calls.filter((c) => c.t === "msg" && /STOLEN/.test(c.d));
+      assert.deepEqual(stolen, [], "no other document used the port or read the reply meant for the first one");
+    });
+
+    await t.test("a reply posted before the hello reaches the document once it says hello", async () => {
+      const out = await run("early");
+      assert.equal(out.steps.early, true);
+      const echo = out.calls.find((c) => c.t === "msg" && kind(c) === "echo");
+      assert.deepEqual(JSON.parse(echo.d).got, { early: true });
+    });
+
+    await t.test("a self-navigation flood costs the host O(1) per load and is paced", async () => {
+      const before = guestRequests("/self-nav").length;
+      const out = await run("selfnav");
+      const navigations = guestRequests("/self-nav").length - before;
+      assert.ok(navigations > 10, `the guest navigated (${navigations} documents)`);
+      assert.ok(out.loadsIn1200 <= 4, `loads reaching nsh_guest_load in 1.2 s: ${out.loadsIn1200} (burst 2, 1/s)`);
     });
 
     await t.test("host clicks and focus moves are no guest activation", async () => {

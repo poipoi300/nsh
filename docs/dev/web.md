@@ -989,8 +989,14 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   shows no guest and `op_guest` refuses one (`nsh_guest_unsupported`). Chromium keeps one credentialless store per
   page, so a guest that keeps its credentials to itself (not `GuestOptions::shared_credentials`) is the page's only
   one, ever (`claimGuestCredentials`, page-wide across players). The relay takes messages only from the `MessagePort`
-  it gives each guest document at its load (`"nsh-guest-port"`): window messages name no document (a document that
-  never finishes loading would speak for the one before), so the web takes none. It numbers documents as they load,
+  it gives each guest document at its load (`"nsh-guest-port"`, posted before any host work): window messages name no
+  document (a document that never finishes loading would speak for the one before), so the web takes none. A port
+  opens only once its document's first message is `{ nshGuestHello: nonce }`, the nonce the relay put in the URL's
+  fragment (`#nsh-guest=`): under Site Isolation the post can reach a document that replaced the loaded one, and the
+  nonce is the only thing that ties a port to the guest. Until then replies wait (16 at most); another first message,
+  or the next load, closes the port. Load reports to the engine are paced in the relay (the policy's burst and rate,
+  at least 1 each; one timer for a held-back one), so a self-navigation flood costs the host a closed port and a new
+  `MessageChannel` per load and nothing more. It numbers documents as they load,
   measures focus (`document.activeElement` is the frame) but no activation (the page's is the app's too), takes a
   token before it serializes or measures a message, caps its size, and hands its bytes to `nsh_guest_message`, where
   the core's ingress gate runs on its length before it is read (invalid UTF-8 is dropped) or queued

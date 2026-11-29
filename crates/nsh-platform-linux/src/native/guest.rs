@@ -61,7 +61,10 @@
 use std::{
     cell::Cell,
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -85,6 +88,14 @@ use crate::{surface::Surface, view::NshView};
 
 /// The script message handler the relay posts to (in the guest's world).
 const HANDLER: &str = "nshGuest";
+
+/// Relay binds asked for, all guests together ([`relay_binds`]).
+static RELAY_BINDS: AtomicU64 = AtomicU64::new(0);
+
+/// How many times relays were asked to bind a document's reply port.
+pub(crate) fn relay_binds() -> u64 {
+    RELAY_BINDS.load(Ordering::Relaxed)
+}
 
 /// NSH's outer document: no script of its own, HTTP(S) frames only.
 const OUTER: &str = "<!doctype html><html><head><meta charset=\"utf-8\">\
@@ -318,7 +329,15 @@ fn document_script(config: &GuestConfig) -> String {
   post({{ t: "doc", id }});
   up.postMessage({{ nshGuestDocument: id }}, "*", [toHost.port2]);
   toHost.port1.onmessage = (event) => toGuest.port1.postMessage(event.data);
+  let first = true;
   toGuest.port1.onmessage = (event) => {{
+    // A hello (the web's handshake, sent by guests written for both) is not
+    // the app's: WebKitGTK needs none.
+    if (first) {{
+      first = false;
+      const d = event.data;
+      if (d !== null && typeof d === "object" && Object.prototype.hasOwnProperty.call(d, "nshGuestHello")) return;
+    }}
     // A token first: nothing else is done with a message past the rate.
     const at = now();
     credit = Math.min(burst, credit + (Math.max(0, at - last) * rate) / 1000);
@@ -339,7 +358,14 @@ fn document_script(config: &GuestConfig) -> String {
     const activated = focused && activation != null && isActive?.call(activation) === true;
     post({{ t: "msg", id, d: text, f: focused, a: activated, c: "port" }});
   }};
-  win.addEventListener("load", () => win.postMessage("nsh-guest-port", "*", [toGuest.port2]), {{ once: true }});
+  // The real load only (a page can dispatch its own `load`, or stop it in
+  // the bubble phase): captured first, trusted events only.
+  const onLoad = (event) => {{
+    if (!event.isTrusted) return;
+    win.removeEventListener("load", onLoad, true);
+    win.postMessage("nsh-guest-port", "*", [toGuest.port2]);
+  }};
+  win.addEventListener("load", onLoad, true);
 }})();"#,
         max = ingress.max_message_bytes,
         burst = ingress.burst,
@@ -385,6 +411,8 @@ struct Shared {
     ended: Cell<bool>,
     /// A timer will hand on the `Load` the load bucket held back.
     load_timer: Cell<bool>,
+    /// The generation whose reply port the relay was last asked to bind.
+    bound: Cell<u64>,
     /// The boundary's clock.
     started: Instant,
 }
@@ -479,49 +507,80 @@ impl Shared {
     }
 
     /// A new guest document (`id`, or `None`: an `about:` one with no
-    /// port) started: it becomes current, the relay closes the old
-    /// document's reply port and binds this one's, and its `Load` goes to
-    /// the app as the load bucket allows.
+    /// port) started: it becomes current here at once, and its `Load` goes
+    /// to the app as the load bucket allows. This is all a document's start
+    /// costs: the relay is told (it closes the old document's reply port and
+    /// binds this one's) only as a `Load` is handed on or a reply goes out,
+    /// so a flood of documents asks nothing of the web process.
     fn start(self: &Rc<Self>, web: &WebView, id: Option<String>, listening: bool) {
         let Some(generation) = self.channel.navigate() else {
             return;
         };
-        let named = id
-            .as_ref()
-            .map_or("null".to_owned(), |id| format!("\"{id}\""));
-        web.evaluate_javascript(
-            &format!(
-                "window.__nshGuest && window.__nshGuest.document({}, {named})",
-                generation.get()
-            ),
-            Some(&self.world),
-            None,
-            None::<&gio::Cancellable>,
-            |_| {},
-        );
         // An `about:` document's empty id never matches a document's.
         *self.document.borrow_mut() = Some((id.unwrap_or_default(), generation));
         if listening {
             let verdict = self.channel.admit_load(self.started.elapsed(), generation);
-            self.load(verdict);
+            self.load(web, verdict);
         }
     }
 
-    /// Acts on the load bucket's verdict: emits the `Load`, or arms a timer
-    /// for one held back.
-    fn load(self: &Rc<Self>, verdict: GuestLoad) {
+    /// The script that has the relay bind the current document's reply
+    /// port, unless it was asked already (empty: nothing to do).
+    fn bind_script(&self) -> String {
+        let Some((id, generation)) = self.document.borrow().clone() else {
+            return String::new();
+        };
+        if self.bound.get() >= generation.get() || !self.channel.is_current(generation) {
+            return String::new();
+        }
+        self.bound.set(generation.get());
+        RELAY_BINDS.fetch_add(1, Ordering::Relaxed);
+        let named = if id.is_empty() {
+            "null".to_owned()
+        } else {
+            format!("\"{id}\"")
+        };
+        format!(
+            "window.__nshGuest && window.__nshGuest.document({}, {named});",
+            generation.get()
+        )
+    }
+
+    /// Has the relay bind the current document's reply port now.
+    fn bind(&self, web: &WebView) {
+        let script = self.bind_script();
+        if !script.is_empty() {
+            web.evaluate_javascript(
+                &script,
+                Some(&self.world),
+                None,
+                None::<&gio::Cancellable>,
+                |_| {},
+            );
+        }
+    }
+
+    /// Acts on the load bucket's verdict: binds the document and emits its
+    /// `Load`, or arms a timer for one held back.
+    fn load(self: &Rc<Self>, web: &WebView, verdict: GuestLoad) {
         match verdict {
-            GuestLoad::Emit(payload) => self.emitter.emit(EventKind::Message, || payload),
+            GuestLoad::Emit(payload) => {
+                // Paced with the Loads: the relay binds the document the app
+                // hears of.
+                self.bind(web);
+                self.emitter.emit(EventKind::Message, || payload);
+            }
             GuestLoad::Later(wait) if !self.load_timer.replace(true) => {
                 let shared: Weak<Self> = Rc::downgrade(self);
+                let page = web.downgrade();
                 glib::timeout_add_local_once(wait, move || {
-                    let Some(shared) = shared.upgrade() else {
+                    let (Some(shared), Some(web)) = (shared.upgrade(), page.upgrade()) else {
                         return;
                     };
                     shared.load_timer.set(false);
                     if !shared.ended.get() {
                         let verdict = shared.channel.flush_load(shared.started.elapsed());
-                        shared.load(verdict);
+                        shared.load(&web, verdict);
                     }
                 });
             }
@@ -583,6 +642,7 @@ impl GuestHost {
             outer_loaded: Cell::new(false),
             ended: Cell::new(false),
             load_timer: Cell::new(false),
+            bound: Cell::new(0),
             started: Instant::now(),
         });
         let session = NetworkSession::new_ephemeral();
@@ -685,43 +745,47 @@ impl GuestHost {
         }
     }
 
-    /// The guest's world and channel, for a reply outside the hosts' borrow.
-    pub(super) fn reply_target(&self) -> (WebView, String, Arc<GuestChannel>) {
-        (
-            self.web.clone(),
-            self.shared.world.clone(),
-            self.shared.channel.clone(),
-        )
+    /// The guest, for a reply outside the hosts' borrow.
+    pub(super) fn reply_target(&self) -> Reply {
+        Reply {
+            web: self.web.clone(),
+            shared: self.shared.clone(),
+        }
     }
 }
 
-/// Sends `data` to the guest document `generation`, if it is still current
-/// here and in the relay ([`nsh_core::Command::GuestPost`]).
-pub(super) fn post(
-    web: &WebView,
-    world: &str,
-    channel: &GuestChannel,
-    generation: u64,
-    data: &str,
-) {
-    let generation = GuestGeneration::from_raw(generation);
-    if !channel.is_current(generation) || data.len() > channel.policy().max_message_bytes {
-        return;
+/// A guest a reply goes to ([`GuestHost::reply_target`]).
+pub(super) struct Reply {
+    web: WebView,
+    shared: Rc<Shared>,
+}
+
+impl Reply {
+    /// Sends `data` to the guest document `generation`, if it is still
+    /// current here and in the relay ([`nsh_core::Command::GuestPost`]),
+    /// binding its reply port first if the relay was not asked to yet.
+    pub(super) fn send(&self, generation: u64, data: &str) {
+        let channel = &self.shared.channel;
+        let generation = GuestGeneration::from_raw(generation);
+        if !channel.is_current(generation) || data.len() > channel.policy().max_message_bytes {
+            return;
+        }
+        let Ok(literal) = serde_json::to_string(data) else {
+            return;
+        };
+        let script = format!(
+            "{}window.__nshGuest && window.__nshGuest.post({}, {literal})",
+            self.shared.bind_script(),
+            generation.get()
+        );
+        self.web.evaluate_javascript(
+            &script,
+            Some(&self.shared.world),
+            None,
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
     }
-    let Ok(literal) = serde_json::to_string(data) else {
-        return;
-    };
-    let script = format!(
-        "window.__nshGuest && window.__nshGuest.post({}, {literal})",
-        generation.get()
-    );
-    web.evaluate_javascript(
-        &script,
-        Some(world),
-        None,
-        None::<&gio::Cancellable>,
-        |_| {},
-    );
 }
 
 impl Drop for GuestHost {

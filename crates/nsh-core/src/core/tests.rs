@@ -16738,8 +16738,8 @@ mod components {
         spawn(async move {
             let c = sandboxed_guest_capabilities().await;
             shown.set(format!(
-                "guests {} activation {} separate {}",
-                c.available, c.activation, c.separate_credentials
+                "guests {} activation {} separate {} exact {}",
+                c.available, c.activation, c.separate_credentials, c.exact_documents
             ));
         });
         text(move || shown.get())
@@ -16772,17 +16772,18 @@ mod components {
         use crate::guest::GuestCapabilities;
         let linux = GuestCapabilities::isolated()
             .with_activation(true)
-            .with_separate_credentials(true);
+            .with_separate_credentials(true)
+            .with_exact_documents(true);
         let web = GuestCapabilities::isolated();
         assert_eq!(
             guest_capabilities_with(linux, true, None),
-            "guests true activation true separate true"
+            "guests true activation true separate true exact true"
         );
         assert_eq!(
             guest_capabilities_with(web, true, None),
-            "guests true activation false separate false"
+            "guests true activation false separate false exact false"
         );
-        let none = "guests false activation false separate false";
+        let none = "guests false activation false separate false exact false";
         // No web views, or no `webview` grant: nothing is promised.
         assert_eq!(guest_capabilities_with(linux, false, None), none);
         assert_eq!(

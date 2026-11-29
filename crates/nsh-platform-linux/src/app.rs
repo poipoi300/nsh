@@ -505,6 +505,7 @@ fn initial_environment() -> Environment {
             nsh_core::guest::GuestCapabilities::isolated()
                 .with_activation(true)
                 .with_separate_credentials(true)
+                .with_exact_documents(true)
         } else {
             nsh_core::guest::GuestCapabilities::default()
         },

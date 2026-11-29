@@ -408,3 +408,104 @@ fn activation_a_platform_cannot_measure_is_reported_as_unknown() {
         "never without focus"
     );
 }
+
+fn us(n: u64) -> Duration {
+    Duration::from_micros(n)
+}
+
+#[test]
+fn sub_millisecond_traffic_still_refills_messages_at_the_rate() {
+    // R2-MEDIUM-1: a message every 500 µs for 2 s at 60/s.
+    let channel = GuestChannel::new(GuestIngressPolicy {
+        burst: 32,
+        per_second: 60,
+        max_pending: usize::MAX,
+        ..GuestIngressPolicy::default()
+    });
+    let g = channel.navigate().unwrap();
+    let mut admitted = 0;
+    for i in 0..4000 {
+        if channel.admit(us(i * 500), g, 1).is_ok() {
+            admitted += 1;
+        }
+    }
+    // The burst, then 60 a second for the 2 s (one token of slack for the
+    // millisecond rounding).
+    assert!(
+        (32 + 119..=32 + 120).contains(&admitted),
+        "{admitted} admitted"
+    );
+}
+
+#[test]
+fn sub_millisecond_documents_still_report_a_load_each_second() {
+    // R2-MEDIUM-1: a new document every 500 µs for 5 s at 1 load/s; the app
+    // handles each Load at once and flushes when told to.
+    let channel = GuestChannel::new(paced(2, 1));
+    let mut emitted = Vec::new();
+    let mut due: Option<Duration> = None;
+    for i in 0..10_000u64 {
+        let now = us(i * 500);
+        let g = channel.navigate().unwrap();
+        let mut verdict = channel.admit_load(now, g);
+        if !matches!(verdict, GuestLoad::Emit(_)) && due.is_some_and(|at| now >= at) {
+            verdict = channel.flush_load(now);
+        }
+        match verdict {
+            GuestLoad::Emit(_) => {
+                emitted.push(now);
+                due = None;
+                channel.deliver_load();
+            }
+            GuestLoad::Later(wait) => due = due.or(Some(now + wait)),
+            GuestLoad::Nothing => {}
+        }
+    }
+    // The burst at once, then about one a second: never a gap much over 1 s.
+    assert!(emitted.len() >= 2 + 4, "{emitted:?}");
+    for pair in emitted.windows(2) {
+        assert!(pair[1] - pair[0] <= ms(1002), "{emitted:?}");
+    }
+}
+
+#[test]
+fn degenerate_policies_are_defined() {
+    // No burst: no message, ever; but the latest document is still
+    // reported (loads keep a token and a rate of at least one).
+    let channel = GuestChannel::new(paced(0, 5));
+    let g1 = channel.navigate().unwrap();
+    assert_eq!(
+        channel.admit(ms(0), g1, 1),
+        Err(GuestRejection::RateLimited)
+    );
+    assert_eq!(
+        channel.admit(ms(5000), g1, 1),
+        Err(GuestRejection::RateLimited)
+    );
+    assert!(matches!(channel.admit_load(ms(0), g1), GuestLoad::Emit(_)));
+    // No rate: the burst only, ever; loads still come, a second apart.
+    let channel = GuestChannel::new(paced(2, 0));
+    let g1 = channel.navigate().unwrap();
+    assert_eq!(channel.admit(ms(0), g1, 1), Ok(()));
+    assert_eq!(channel.admit(ms(0), g1, 1), Ok(()));
+    assert_eq!(
+        channel.admit(ms(60_000), g1, 1),
+        Err(GuestRejection::RateLimited)
+    );
+    assert!(matches!(channel.admit_load(ms(0), g1), GuestLoad::Emit(_)));
+    channel.deliver_load();
+    let g2 = channel.navigate().unwrap();
+    assert!(matches!(channel.admit_load(ms(0), g2), GuestLoad::Emit(_)));
+    channel.deliver_load();
+    let g3 = channel.navigate().unwrap();
+    assert_eq!(channel.admit_load(ms(0), g3), GuestLoad::Later(ms(1000)));
+    assert_eq!(load_of(channel.flush_load(ms(1000))), Some(g3));
+}
+
+#[test]
+fn the_first_document_is_generation_one() {
+    let channel = GuestChannel::new(GuestIngressPolicy::default());
+    let first = channel.navigate().unwrap();
+    assert!(first.is_first());
+    assert!(!channel.navigate().unwrap().is_first());
+}

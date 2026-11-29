@@ -75,6 +75,14 @@ pub use nsh_engine::{
 
 #[cfg(feature = "dev")]
 pub use crate::app::set_root;
+
+/// How many times sandboxed guests' relays were asked to bind a document's
+/// reply port, all guests together (tests of the guest boundary).
+#[cfg(feature = "webview")]
+#[doc(hidden)]
+pub fn guest_relay_binds() -> u64 {
+    native::relay_binds()
+}
 pub use crate::{
     app::{AppOptions, AppSource, AppView, run_app, set_components, set_ui_sets},
     image::AssetBase,

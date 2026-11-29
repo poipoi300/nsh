@@ -22,10 +22,22 @@
  * - Without hostDocuments (the web) the relay runs in the app's page. It
  *   numbers guest documents as they load and gives each one a MessagePort
  *   of its own: it posts "nsh-guest-port" with the port to the guest's
- *   window. Only port messages are taken: a window message names no
- *   document (every document of the frame shares its window), so a
- *   document that never finishes loading could speak for the one before.
+ *   window before anything else is done. The web cannot tell which
+ *   document of the frame a post reaches (a document that replaced the
+ *   loaded one in between gets it), so a port opens only once the document
+ *   holding it proves it knows the guest's nonce: its first message must
+ *   be { nshGuestHello: nonce }, the nonce NSH put in the fragment of the
+ *   URL it loaded ("#nsh-guest=<nonce>", or "&nsh-guest=<nonce>" after a
+ *   fragment of the URL's own). Until then nothing it sends is taken and
+ *   replies wait (a few); another first message closes the port, and so
+ *   does the next load. Loads are reported to the host paced by a bucket
+ *   of the policy's burst and rate (the latest one always, perhaps
+ *   later), and before the first message of their document.
+ *   Only port messages are taken: a window message names no document
+ *   (every document of the frame shares its window), so a document that
+ *   never finishes loading could speak for the one before.
  *   No activation is reported: the page's activation is the app's too.
+ *   On WebKitGTK no nonce is given and no hello is needed.
  * - With hostDocuments (WebKitGTK) the relay runs in NSH's own outer
  *   document. A script of NSH's in the guest document's own isolated
  *   world owns the guest's port and talks to the host directly; it hands
@@ -62,6 +74,15 @@ function nshGuestRelay(frame, config, host) {
   // host names the current one (a few at most).
   const offered = new Map();
   let wanted = null;
+  // The web: the guest's nonce, the latest document's port until its hello
+  // ({ own, g, replies }), and the load reports' pacing.
+  const nonce = config.hostDocuments
+    ? null
+    : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  let pending = null;
+  const loadBurst = Math.max(1, config.burst), loadRate = Math.max(1, config.perSecond);
+  let loadCredit = loadBurst, loadLast = now(), loadTimer = null, reported = 0;
+  const MAX_WAITING_REPLIES = 16;
 
   frame.setAttribute("sandbox", config.sandbox);
   if (config.allow) frame.setAttribute("allow", config.allow);
@@ -108,6 +129,11 @@ function nshGuestRelay(frame, config, host) {
 
   function forward(g, data, channel) {
     if (stopped || !g || !take()) return;
+    // The host hears of a document before its first message.
+    if (!config.hostDocuments && reported < g) {
+      reported = g;
+      host.send({ t: "load", g });
+    }
     let text = data;
     if (typeof data === "string") {
       if (data.length > config.maxBytes) return;
@@ -129,18 +155,58 @@ function nshGuestRelay(frame, config, host) {
     generation = g;
   }
 
+  // Tells the host of the latest document, paced: now if the load bucket
+  // has a token, else from one timer.
+  function reportLoad() {
+    if (stopped || reported >= generation) return;
+    const at = now();
+    loadCredit = Math.min(loadBurst, loadCredit + (Math.max(0, at - loadLast) * loadRate) / 1000);
+    loadLast = at;
+    if (loadCredit >= 1) {
+      loadCredit -= 1;
+      reported = generation;
+      host.send({ t: "load", g: generation });
+    } else if (loadTimer === null) {
+      loadTimer = setTimeout(() => {
+        loadTimer = null;
+        reportLoad();
+      }, Math.ceil(((1 - loadCredit) * 1000) / loadRate));
+    }
+  }
+
   if (!config.hostDocuments) {
     frame.addEventListener("load", () => {
       if (stopped) return;
+      // The previous document's ports close: it is gone.
+      port?.close();
+      port = null;
+      pending?.own.close();
       const channel = new MessageChannel();
       const own = channel.port1;
       const g = generation + 1;
-      bind(g, own);
+      generation = g;
+      const state = { own, g, replies: [] };
+      pending = state;
       own.onmessage = (event) => {
-        if (port === own) forward(g, event.data, "port");
+        if (port === own) {
+          forward(g, event.data, "port");
+          return;
+        }
+        if (pending !== state) return;
+        // The first message decides: the nonce opens the port, anything
+        // else closes it.
+        pending = null;
+        const hello = event.data;
+        if (hello !== null && typeof hello === "object" && hello.nshGuestHello === nonce) {
+          port = own;
+          for (const reply of state.replies) own.postMessage(reply);
+        } else {
+          own.close();
+        }
       };
-      host.send({ t: "load", g });
+      // The port first: no host work between the load and its post.
       frame.contentWindow?.postMessage("nsh-guest-port", "*", [channel.port2]);
+      reportLoad();
     });
   }
 
@@ -171,18 +237,26 @@ function nshGuestRelay(frame, config, host) {
   // The web takes port messages only (see above).
   if (config.hostDocuments) addEventListener("message", onMessage);
 
-  frame.src = config.url;
+  // The web: the nonce rides in the fragment (never sent to a server).
+  frame.src = nonce === null
+    ? config.url
+    : config.url + (config.url.includes("#") ? "&" : "#") + "nsh-guest=" + nonce;
 
   return {
     post(g, json) {
-      if (stopped || !port || g !== generation) return false;
+      if (stopped || g !== generation) return false;
+      const waiting = !port && pending?.g === g ? pending : null;
+      if (!port && !waiting) return false;
+      if (waiting && waiting.replies.length >= MAX_WAITING_REPLIES) return false;
       let message;
       try {
         message = parse(json);
       } catch {
         return false;
       }
-      port.postMessage(message);
+      // Before the document's hello, replies wait for it.
+      if (waiting) waiting.replies.push(message);
+      else port.postMessage(message);
       return true;
     },
     document(g, id) {
@@ -207,6 +281,9 @@ function nshGuestRelay(frame, config, host) {
       stopped = true;
       port?.close();
       port = null;
+      pending?.own.close();
+      pending = null;
+      if (loadTimer !== null) clearTimeout(loadTimer);
       for (const stale of offered.values()) stale.close();
       offered.clear();
       if (config.hostDocuments) removeEventListener("message", onMessage);

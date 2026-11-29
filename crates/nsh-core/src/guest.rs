@@ -15,10 +15,24 @@
 //!   with a transferred `MessagePort` to it: from its parent on the web,
 //!   from the document's own window on WebKitGTK (NSH's script in the
 //!   guest's isolated world). A page takes the first such message whose
-//!   `source` is `parent` or `window`. Messages it posts on that port reach
-//!   the app with that document's generation, and the app's replies
-//!   ([`GuestRef::post`]) go only to that port. A port belongs to one
-//!   document: a reply can never reach the document that replaced it.
+//!   `source` is `parent` or `window`, and posts `{ nshGuestHello: nonce }`
+//!   on it first, `nonce` being the `nsh-guest` parameter of its URL's
+//!   fragment (`new URLSearchParams(location.hash.slice(1)).get("nsh-guest")`).
+//!   On the web NSH loads the guest's URL with `#nsh-guest=<nonce>` (or
+//!   `&nsh-guest=<nonce>` after a fragment of its own), and a port opens
+//!   only once the document holding it said hello with that nonce: the web
+//!   cannot tell which document of a frame a post reaches (one that
+//!   replaced the loaded document in between gets it), so the nonce is
+//!   what ties a port to the guest. Until then nothing it sends is taken
+//!   and the app's replies wait (a few); any other first message closes
+//!   the port. A document the guest navigates to gets a port of its own
+//!   but opens it only if the guest handed it the nonce (keeping the
+//!   fragment). WebKitGTK gives no nonce and needs no hello (NSH's script
+//!   in each document tells documents apart), and drops one sent anyway.
+//!   Messages a page posts on its open port reach the app with that
+//!   document's generation, and the app's replies ([`GuestRef::post`]) go
+//!   only to that port. A port belongs to one document: a reply can never
+//!   reach the document that replaced it.
 //! - **Window** (WebKitGTK only): `parent.postMessage(json, "*")`. Accepted
 //!   from the guest's window only, stamped with the generation current when
 //!   the relay received it ([`GuestChannelKind::Window`]): a message sent
@@ -136,10 +150,13 @@ impl GuestPermissions {
 pub struct GuestIngressPolicy {
     /// The most UTF-8 bytes one message may have (256 KiB by default).
     pub max_message_bytes: usize,
-    /// Messages accepted in a burst: the token bucket's size (32).
+    /// Messages accepted in a burst: the token bucket's size (32). 0: no
+    /// message is ever accepted.
     pub burst: u32,
     /// Messages accepted per second once the burst is spent: the bucket's
-    /// refill rate (60).
+    /// refill rate (60). 0: the burst only, ever. `Load` events use the
+    /// same burst and rate, but at least 1 each, so the latest document is
+    /// always reported.
     pub per_second: u32,
     /// Messages accepted but not yet handled by the app (16): past it, new
     /// ones are dropped until the app catches up.
@@ -195,6 +212,14 @@ pub struct GuestCapabilities {
     /// web every guest of a page shares the one `credentialless` store
     /// Chromium keeps per page ([`GuestOptions::shared_credentials`]).
     pub separate_credentials: bool,
+    /// A generation names exactly one document (WebKitGTK: NSH's script in
+    /// each document numbers it). On the web a port's generation names the
+    /// document that proved it knows the guest's nonce (the
+    /// `#nsh-guest=` fragment of the URL NSH loaded): that document, or one
+    /// the guest handed the nonce to. The web cannot tell which document of
+    /// a frame received a port, so a document without the nonce never gets
+    /// a working port there.
+    pub exact_documents: bool,
 }
 
 impl GuestCapabilities {
@@ -219,6 +244,12 @@ impl GuestCapabilities {
         self.separate_credentials = yes;
         self
     }
+
+    /// With [`exact_documents`](Self::exact_documents) set to `yes`.
+    pub fn with_exact_documents(mut self, yes: bool) -> Self {
+        self.exact_documents = yes;
+        self
+    }
 }
 
 /// One guest document, as NSH numbers them: a new document (a navigation
@@ -238,6 +269,15 @@ impl GuestGeneration {
     /// Its number.
     pub fn get(self) -> u64 {
         self.0
+    }
+
+    /// Whether it is the guest's first document (generation 1): NSH numbers
+    /// a guest's documents from 1, in order. A coalesced
+    /// [`GuestEvent::Load`] can report a later document first, so "a Load
+    /// that is not the first document's" is `!generation.is_first()`, not
+    /// "the second Load".
+    pub fn is_first(self) -> bool {
+        self.0 == 1
     }
 }
 
@@ -330,7 +370,11 @@ pub enum GuestEvent {
     /// bucket of their own (a message flood never holds one back), and at
     /// most one waits for the app: documents that start meanwhile fold into
     /// it, and `generation` is the document current when the app handles
-    /// it. The latest document is always reported, only perhaps later.
+    /// it. The latest document is always reported, only perhaps later, so
+    /// the first `Load` an app hears of can be a later document's: a
+    /// navigation away from the first document is a `Load` whose
+    /// generation is not [first](GuestGeneration::is_first), not "the
+    /// second Load". On the web its port opens at the document's hello.
     Load {
         /// The current document.
         generation: GuestGeneration,
@@ -461,16 +505,28 @@ impl Bucket {
     /// does not move the reference back).
     fn refill(&mut self, now: Duration, burst: u32, per_second: u32) {
         let capacity = u64::from(burst) * TOKEN;
-        if let Some(last) = self.last {
-            let elapsed = now.saturating_sub(last);
-            // tokens per millisecond = per_second * TOKEN / 1000 = per_second.
-            let refill = elapsed.as_millis().saturating_mul(u128::from(per_second));
-            let refill = u64::try_from(refill).unwrap_or(u64::MAX);
-            self.tokens = self.tokens.saturating_add(refill).min(capacity);
-        }
-        if self.last.is_none_or(|last| now > last) {
+        let Some(last) = self.last else {
             self.last = Some(now);
+            return;
+        };
+        if now <= last {
+            return;
         }
+        // Whole milliseconds only: tokens per millisecond = per_second *
+        // TOKEN / 1000 = per_second.
+        let elapsed = (now - last).as_millis();
+        let refill = elapsed.saturating_mul(u128::from(per_second));
+        let refill = u64::try_from(refill).unwrap_or(u64::MAX);
+        self.tokens = self.tokens.saturating_add(refill).min(capacity);
+        // The reference moves by the time credited only, so the part of a
+        // millisecond not credited yet carries over (calls less than a
+        // millisecond apart still refill). A full bucket, or one with no
+        // rate, banks nothing: there it moves to now.
+        self.last = Some(if self.tokens >= capacity || per_second == 0 {
+            now
+        } else {
+            last + Duration::from_millis(u64::try_from(elapsed).unwrap_or(u64::MAX))
+        });
     }
 
     /// Takes a token, if one is there.
@@ -482,7 +538,8 @@ impl Bucket {
         ok
     }
 
-    /// How long until a token is there at `per_second` (none: never).
+    /// How long until a token is there at `per_second` (none: never),
+    /// counted from the reference (at most a millisecond early).
     fn wait(&self, per_second: u32) -> Option<Duration> {
         let missing = TOKEN.saturating_sub(self.tokens);
         (per_second > 0)
@@ -506,6 +563,7 @@ impl GuestChannel {
     /// A channel enforcing `policy`, with no document yet.
     pub fn new(policy: GuestIngressPolicy) -> Self {
         let tokens = u64::from(policy.burst) * TOKEN;
+        let load_tokens = u64::from(policy.burst.max(1)) * TOKEN;
         Self {
             policy,
             state: Mutex::new(State {
@@ -513,7 +571,10 @@ impl GuestChannel {
                 open: true,
                 bucket: Bucket { tokens, last: None },
                 pending: 0,
-                loads: Bucket { tokens, last: None },
+                loads: Bucket {
+                    tokens: load_tokens,
+                    last: None,
+                },
                 load_waiting: false,
                 load_owed: false,
                 counts: GuestCounts::default(),
@@ -667,19 +728,24 @@ impl GuestChannel {
             state.load_owed = false;
             return GuestLoad::Nothing;
         }
-        state
-            .loads
-            .refill(now, self.policy.burst, self.policy.per_second);
+        let (burst, per_second) = self.load_pace();
+        state.loads.refill(now, burst, per_second);
         if !state.loads.take() {
             return state
                 .loads
-                .wait(self.policy.per_second)
+                .wait(per_second)
                 .map_or(GuestLoad::Nothing, GuestLoad::Later);
         }
         state.load_owed = false;
         state.load_waiting = true;
         state.counts.loads += 1;
         GuestLoad::Emit(wire::load(GuestGeneration(state.generation)))
+    }
+
+    /// The load bucket's burst and rate: the policy's, but at least one
+    /// each, so the latest document is always reported.
+    fn load_pace(&self) -> (u32, u32) {
+        (self.policy.burst.max(1), self.policy.per_second.max(1))
     }
 
     /// The core hands the waiting `Load` to the app: the document current

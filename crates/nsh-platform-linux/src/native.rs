@@ -53,6 +53,8 @@ use crate::{image::AssetBase, surface::Surface, view::NshView};
 #[cfg(feature = "webview")]
 mod guest;
 #[cfg(feature = "webview")]
+pub(crate) use guest::relay_binds;
+#[cfg(feature = "webview")]
 mod web;
 #[cfg(feature = "webview")]
 mod web_scheme;
@@ -453,8 +455,8 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
                 Some(Host::Guest(guest)) => Some(guest.reply_target()),
                 _ => None,
             };
-            if let Some((web, world, channel)) = target {
-                guest::post(&web, &world, &channel, *generation, data);
+            if let Some(reply) = target {
+                reply.send(*generation, data);
             }
         }
         #[cfg(feature = "webview")]

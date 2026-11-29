@@ -28,6 +28,8 @@ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Requests the fixture server saw: path and `Cookie` header.
 static REQUESTS: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
 static BASE: OnceLock<String> = OnceLock::new();
+/// When the test started (the G guest's Loads are logged against it).
+static START: OnceLock<Instant> = OnceLock::new();
 /// Counts of the sibling guest's boundary (it floods), read at the end.
 static COUNTS: Mutex<Option<nsh_core::guest::GuestCounts>> = Mutex::new(None);
 /// The refs of the guests whose state is read at the end: the counted
@@ -170,6 +172,53 @@ addEventListener("message", (e) => {
 });
 </script>"#;
 
+/// R2-MEDIUM-1/2: a continuous document.open loop for 4.5 s, driven by a
+/// MessageChannel (no network). It starts 2.5 s after the guest loaded, once
+/// the other guests' exchanges are done (it keeps the host's main thread
+/// busy).
+const CONTINUOUS_FLOOD: &str = r#"<!doctype html><meta charset="utf-8"><title>continuous</title>
+<script>
+const t0 = performance.now();
+const ch = new MessageChannel();
+let n = 0;
+ch.port1.onmessage = () => {
+  if (performance.now() - t0 > 7000) return;
+  document.open();
+  document.write("<p>" + n++ + "</p>");
+  document.close();
+  ch.port2.postMessage(0);
+};
+setTimeout(() => ch.port2.postMessage(0), 2500);
+</script>"#;
+
+/// R2-LOW-2: a page that fires its own `load` while the real one hangs.
+const SYNTHETIC_LOAD: &str = r#"<!doctype html><meta charset="utf-8"><title>synthetic</title>
+<script>
+addEventListener("message", (e) => {
+  if (e.data === "nsh-guest-port" && e.ports[0]) e.ports[0].postMessage({ kind: "synthetic-got-port", readyState: document.readyState });
+});
+setTimeout(() => dispatchEvent(new Event("load")), 300);
+</script><img src="/hang">"#;
+
+/// R2-LOW-2: a page that stops `load` before the bubble phase.
+const STOPPED_LOAD: &str = r#"<!doctype html><meta charset="utf-8"><title>stopped</title>
+<script>
+addEventListener("load", (e) => e.stopImmediatePropagation(), true);
+addEventListener("message", (e) => {
+  if (e.data === "nsh-guest-port" && e.ports[0]) e.ports[0].postMessage({ kind: "stopped-load-port" });
+});
+</script>"#;
+
+/// A guest written for the web too: it says hello first.
+const HELLO: &str = r#"<!doctype html><meta charset="utf-8"><title>hello</title>
+<script>
+addEventListener("message", (e) => {
+  if (e.data !== "nsh-guest-port" || !e.ports[0]) return;
+  e.ports[0].postMessage({ nshGuestHello: new URLSearchParams(location.hash.slice(1)).get("nsh-guest") });
+  e.ports[0].postMessage({ kind: "after-hello" });
+});
+</script>"#;
+
 /// The loopback fixture server: guests, the nested document, and probes.
 fn serve() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -212,6 +261,15 @@ fn serve() -> String {
                     "/document-flood" => DOCUMENT_FLOOD,
                     "/quiet" => "<!doctype html><title>quiet</title>quiet",
                     "/counted" => COUNTED,
+                    "/continuous" => CONTINUOUS_FLOOD,
+                    "/synthetic" => SYNTHETIC_LOAD,
+                    "/stopped" => STOPPED_LOAD,
+                    "/hello" => HELLO,
+                    // Never answers (the stream stays open until the test ends).
+                    "/hang" => {
+                        std::thread::sleep(Duration::from_secs(60));
+                        ""
+                    }
                     _ => "",
                 };
                 let status = if body.is_empty() {
@@ -384,12 +442,31 @@ fn GuestApp() -> impl IntoElement {
         }
     };
     let e = guest_ref();
-    let (d_end, e_end, f_end) = (d.clone(), e.clone(), f.clone());
+    let g = guest_ref();
+    let on_g = move |event: &GuestEvent| {
+        if let GuestEvent::Load { generation } = event {
+            let at = START.get().unwrap().elapsed().as_millis();
+            log(format!("G load {} at {at}", generation.get()));
+        }
+    };
+    // The guests whose messages are only logged.
+    let logged = |name: &'static str| {
+        move |event: &GuestEvent| {
+            if let GuestEvent::Message(m) = event {
+                log(format!("{name} message data={}", m.data));
+            }
+        }
+    };
+    let (d_end, e_end, f_end, g_end) = (d.clone(), e.clone(), f.clone(), g.clone());
     set_timeout(Duration::from_millis(11_000), move || {
         let mut refs = REFS.lock().unwrap();
-        for (name, guest) in [("D", &d_end), ("E", &e_end), ("F", &f_end)] {
+        for (name, guest) in [("D", &d_end), ("E", &e_end), ("F", &f_end), ("G", &g_end)] {
             refs.push((name, guest.current(), guest.counts()));
         }
+        log(format!(
+            "relay binds {}",
+            nsh_platform_linux::guest_relay_binds()
+        ));
     });
     view()
         .w_full()
@@ -439,6 +516,37 @@ fn GuestApp() -> impl IntoElement {
                     sandboxed_guest(format!("{base}/counted"), paced("Counted", 3, 0, 16))
                         .guest_ref(&f)
                         .on_event(on_f)
+                        .w(px(220.0))
+                        .h_full(),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .h(px(40.0))
+                .child(
+                    sandboxed_guest(format!("{base}/continuous"), paced("Continuous", 2, 1, 2))
+                        .guest_ref(&g)
+                        .on_event(on_g)
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/synthetic"), titled("Synthetic load"))
+                        .on_event(logged("S2"))
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/stopped"), titled("Stopped load"))
+                        .on_event(logged("P"))
+                        .w(px(220.0))
+                        .h_full(),
+                )
+                .child(
+                    sandboxed_guest(format!("{base}/hello"), titled("Hello"))
+                        .on_event(logged("H"))
                         .w(px(220.0))
                         .h_full(),
                 ),
@@ -656,6 +764,56 @@ fn verdict() -> Vec<(&'static str, bool, String)> {
             format!("{:?}", state("F")),
         ),
     ]);
+    let g_loads: Vec<(u64, u128)> = log
+        .iter()
+        .filter_map(|l| {
+            let rest = l.strip_prefix("G load ")?;
+            let (g, at) = rest.split_once(" at ")?;
+            Some((g.parse().ok()?, at.parse().ok()?))
+        })
+        .collect();
+    let g_state = state("G").and_then(|(_, g, _)| g).map(|g| g.get());
+    let binds: Option<u64> =
+        find("relay binds ").and_then(|l| l["relay binds ".len()..].parse().ok());
+    // The flood runs from about 2.5 s after G's first document to 7 s.
+    let flooding: Vec<_> = g_loads.iter().filter(|(g, _)| *g > 1).collect();
+    let widest = flooding
+        .windows(2)
+        .map(|w| w[1].1 - w[0].1)
+        .max()
+        .unwrap_or(u128::MAX);
+    checks.extend([
+        (
+            "a sub-millisecond document flood still reports a Load about each second",
+            g_state.is_some_and(|g| g > 1000) && flooding.len() >= 4 && widest <= 1600,
+            format!("current {g_state:?}, loads {g_loads:?}, widest gap {widest} ms"),
+        ),
+        (
+            "a document flood asks the relay for nothing per document",
+            g_state.is_some_and(|g| g > 1000) && binds.is_some_and(|b| b < 100),
+            format!("relay binds {binds:?} for {g_state:?} documents"),
+        ),
+        (
+            "a page's own load event gets it no port",
+            find("S2 message").is_none() && requests.iter().any(|(p, _)| p == "/hang"),
+            find("S2 message").unwrap_or_default(),
+        ),
+        (
+            "a page that stops load in the capture phase still gets its port",
+            find("P message").is_some_and(|l| l.contains("stopped-load-port")),
+            String::new(),
+        ),
+        (
+            "a hello is not the app's",
+            find("H message").is_some_and(|l| l.contains("after-hello"))
+                && !log.iter().any(|l| l.contains("nshGuestHello")),
+            log.iter()
+                .filter(|l| l.starts_with("H "))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" | "),
+        ),
+    ]);
     if std::env::var_os("NSH_GUEST_CLICK").is_some() {
         let clicked = find("kind=clicked");
         checks.push((
@@ -686,6 +844,7 @@ fn main() {
         return;
     }
     BASE.set(serve()).unwrap();
+    START.set(Instant::now()).unwrap();
     let started = Instant::now();
     glib::timeout_add_local(Duration::from_millis(250), {
         let mut clicked = false;
