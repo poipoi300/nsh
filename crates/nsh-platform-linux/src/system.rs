@@ -1549,8 +1549,10 @@ async fn read_clipboard_once(board: &gdk::Clipboard) -> nsh_core::PasteEvent {
         paste.bound_uris();
     }
     // A file list's icon is no image of the user's.
+    // Nor is it when its URLs were all left out.
     if has_image
         && paste.uris.is_empty()
+        && paste.dropped.uris == 0
         && let Ok(Some(texture)) = board.read_texture_future().await
     {
         paste.files.push(nsh_core::PastedFile::image(
@@ -1919,6 +1921,38 @@ mod tests {
         });
     }
 
+    /// A file manager's copy whose URLs were all past their limit: its icon
+    /// is still no image of the user's (review round 3), so the paste
+    /// holds no file, only the count of URLs left out.
+    #[test]
+    fn a_file_list_left_out_past_its_limit_pastes_no_icon() {
+        crate::gtk_test::run(|| {
+            let (window, view, read) = paste_target();
+            let long = format!("/{}", "a".repeat(nsh_core::PasteEvent::URI_UNITS_LIMIT));
+            let list = gdk::FileList::from_array(&[gio::File::for_path(long)]);
+            let icon = gdk::MemoryTexture::new(
+                1,
+                1,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_static(&[0, 0, 0, 255]),
+                4,
+            );
+            view.clipboard()
+                .set_content(Some(&gdk::ContentProvider::new_union(&[
+                    gdk::ContentProvider::for_value(&list.to_value()),
+                    gdk::ContentProvider::for_value(&icon.upcast::<gdk::Texture>().to_value()),
+                ])))
+                .unwrap();
+            read_into(&view, &read);
+            assert!(crate::gtk_test::wait_until(|| !read.borrow().is_empty()));
+            let paste = read.borrow()[0].clone();
+            assert!(paste.uris.is_empty());
+            assert_eq!(paste.dropped.uris, 1);
+            assert!(paste.files.is_empty(), "{} files", paste.files.len());
+            window.destroy();
+        });
+    }
+
     /// Another copy while a paste reads: the paste is all of the new copy,
     /// never the old copy's text with the new one's HTML.
     #[test]
@@ -2034,7 +2068,6 @@ mod tests {
                 Some("<b>é")
             );
             assert_eq!(html_read(b"\xFF\xFE<\0b\0>\0\xE9\0!\0", 4), None);
-            // Invalid UTF-8 decodes to more units than counted: checked again.
             // Invalid UTF-8: a U+FFFD each stray continuation byte.
             assert_eq!(html_read(b"ab\x80\x80", 3), None);
             assert_eq!(
