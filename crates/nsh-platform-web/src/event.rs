@@ -10,11 +10,15 @@ use nsh_core::{
     geometry::{DevicePixels, point, size},
 };
 
-/// A paste as `nsh_paste` gets it: `value`, the JSON `{ text, html, files:
-/// [{ name, type, size }], uris }` `web/nsh.js` reads from one `paste`
-/// event's `clipboardData`, and the files' bytes one after the other. Its
-/// plain text and HTML stay as the browser gave them, together (the HTML
-/// untrusted, unread here); a file whose bytes are missing ends the files.
+/// A paste as `nsh_paste` gets it: `value`, the JSON `{ textBytes,
+/// htmlBytes, files: [{ name, type, size }], uris }` `web/nsh.js` makes of
+/// one `paste` event's `clipboardData`, and `bytes`: its plain text and its
+/// HTML as UTF-8, then the files' bytes, one after the other. The flavors
+/// stay as the browser gave them, together (the HTML untrusted, unread
+/// here); either one past its limit ([`nsh_core::PasteEvent::TEXT_LIMIT`],
+/// [`nsh_core::PasteEvent::HTML_LIMIT`]) is dropped before it is copied. A
+/// size that is not a whole number, or runs past `bytes`, ends the paste
+/// there: what follows it is left out.
 pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteEvent {
     let text = |v: &serde_json::Value, k: &str| {
         v.get(k)
@@ -22,26 +26,7 @@ pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteE
             .unwrap_or_default()
             .to_owned()
     };
-    let mut paste = nsh_core::PasteEvent::new(text(value, "text"));
-    paste.html = text(value, "html");
-    let mut at = 0usize;
-    for file in value
-        .get("files")
-        .and_then(|f| f.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let size = file.get("size").and_then(|s| s.as_u64()).unwrap_or(0) as usize;
-        let Some(part) = at.checked_add(size).and_then(|end| bytes.get(at..end)) else {
-            break;
-        };
-        at += size;
-        paste.files.push(nsh_core::PastedFile::new(
-            text(file, "name"),
-            text(file, "type"),
-            part.to_vec(),
-        ));
-    }
+    let mut paste = nsh_core::PasteEvent::default();
     paste.uris = value
         .get("uris")
         .and_then(|u| u.as_array())
@@ -49,7 +34,64 @@ pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteE
         .flatten()
         .filter_map(|u| u.as_str().map(str::to_owned))
         .collect();
+    let mut rest = bytes;
+    let Some(plain) = flavor(value, &mut rest, "textBytes") else {
+        return paste;
+    };
+    paste.text = bounded(plain, nsh_core::PasteEvent::TEXT_LIMIT);
+    let Some(html) = flavor(value, &mut rest, "htmlBytes") else {
+        return paste;
+    };
+    paste.html = bounded(html, nsh_core::PasteEvent::HTML_LIMIT);
+    for file in value
+        .get("files")
+        .and_then(|f| f.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(part) = file.get("size").and_then(|size| take(&mut rest, size)) else {
+            break;
+        };
+        paste.files.push(nsh_core::PastedFile::new(
+            text(file, "name"),
+            text(file, "type"),
+            part.to_vec(),
+        ));
+    }
     paste
+}
+
+/// The flavor `value` gives the size of under `key`, taken from `rest`:
+/// empty when it gives none, `None` when the size is bad. Invalid UTF-8
+/// (which `nsh.js`'s encoder never makes) is an empty flavor.
+fn flavor<'a>(value: &serde_json::Value, rest: &mut &'a [u8], key: &str) -> Option<&'a str> {
+    match value.get(key) {
+        None => Some(""),
+        Some(size) => take(rest, size).map(|b| std::str::from_utf8(b).unwrap_or_default()),
+    }
+}
+
+/// The first `size` bytes of `rest`, which keeps what follows: `None` when
+/// `size` is no whole number or `rest` is shorter. Measured in `u64`, so a
+/// size past 32 bits never wraps on wasm32.
+fn take<'a>(rest: &mut &'a [u8], size: &serde_json::Value) -> Option<&'a [u8]> {
+    let size = size.as_u64()?;
+    if size > rest.len() as u64 {
+        return None;
+    }
+    let (part, after) = rest.split_at(usize::try_from(size).ok()?);
+    *rest = after;
+    Some(part)
+}
+
+/// `text` as an owned string, or empty when it is longer than `limit` UTF-16
+/// code units.
+fn bounded(text: &str, limit: usize) -> String {
+    if nsh_core::PasteEvent::flavor_fits(text, limit) {
+        text.to_owned()
+    } else {
+        String::new()
+    }
 }
 
 /// `value`, the JSON payload of a `kind` event, as the core takes it.

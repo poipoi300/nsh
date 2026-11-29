@@ -980,7 +980,12 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   takes before the PNG, so a GIF read back keeps its frames. A write that fails is a console warning; `writeImage` has resolved already.
   A paste into an input reads `text/plain`, `text/html`, the files and `file:` URIs from the one `paste` event's
   `clipboardData` and crosses once (`nsh_paste`, decoded by `event::paste`): `onPaste` gets both flavors together,
-  the missing one empty (`web/paste-browser.test.mjs`: a trusted paste in headless Chromium).
+  the missing one empty (`web/paste-browser.test.mjs`: a trusted paste in headless Chromium). The text and the HTML
+  cross as UTF-8 bytes ahead of the files' (the JSON holds their sizes, so no escape can outgrow a string), and a
+  flavor longer than `PasteEvent::TEXT_LIMIT` / `HTML_LIMIT` (144,004,096 UTF-16 code units; `PASTE_TEXT_LIMIT` /
+  `PASTE_HTML_LIMIT` in `nsh.js`, which `tests/text` checks) is dropped in the page before it is encoded or copied
+  into the module's memory; `event::paste` checks again, and a part whose size is no whole number or runs past the
+  bytes ends the paste there.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
   image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden

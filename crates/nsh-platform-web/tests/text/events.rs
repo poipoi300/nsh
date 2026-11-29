@@ -167,6 +167,23 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
     assert!(payload(EventKind::MouseUp, json!({ "button": "side" })).is_none());
 }
 
+/// What `nsh.js` sends for a paste of `text` and `html` and files of
+/// `sizes`: the JSON and the bytes, text and HTML first.
+fn pasted(
+    text: &str,
+    html: &str,
+    files: serde_json::Value,
+    file_bytes: &[u8],
+) -> (serde_json::Value, Vec<u8>) {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.extend_from_slice(html.as_bytes());
+    bytes.extend_from_slice(file_bytes);
+    let json = json!({
+        "textBytes": text.len(), "htmlBytes": html.len(), "files": files, "uris": []
+    });
+    (json, bytes)
+}
+
 /// One `paste` event's flavors reach the core together, as the browser
 /// gave them (`event::paste`): plain text and HTML byte for byte, either
 /// empty when the clipboard held none, files cut from the bytes in order.
@@ -174,45 +191,136 @@ fn a_release_reports_its_button_but_not_one_it_cannot_name() {
 fn a_paste_carries_its_text_and_html_together() {
     use crate::event::paste;
 
-    let html =
-        "<meta charset=\"utf-8\"><div data-t3-context-fragment=\"%7B%7D\"><p>é <b>x</b></p></div>";
-    let both = paste(
-        &json!({ "text": "é x\r\n", "html": html, "files": [], "uris": [] }),
-        &[],
+    let html = "<meta charset=\"utf-8\"><div data-t3-context-fragment=\"%7B%7D\"><p>é <b>\"x\"</b></p></div>";
+    let (json, bytes) = pasted("é x\r\n\u{1}", html, json!([]), &[]);
+    let both = paste(&json, &bytes);
+    assert_eq!(
+        (both.text.as_str(), both.html.as_str()),
+        ("é x\r\n\u{1}", html)
     );
-    assert_eq!((both.text.as_str(), both.html.as_str()), ("é x\r\n", html));
     assert!(both.files.is_empty() && both.uris.is_empty());
 
-    let html_only = paste(&json!({ "text": "", "html": html }), &[]);
+    let (json, bytes) = pasted("", html, json!([]), &[]);
+    let html_only = paste(&json, &bytes);
     assert_eq!(
         (html_only.text.as_str(), html_only.html.as_str()),
         ("", html)
     );
-    let text_only = paste(&json!({ "text": "plain", "html": "" }), &[]);
+    let (json, bytes) = pasted("plain", "", json!([]), &[]);
+    let text_only = paste(&json, &bytes);
     assert_eq!(
         (text_only.text.as_str(), text_only.html.as_str()),
         ("plain", "")
     );
 
-    let files = paste(
-        &json!({
-            "text": "", "html": "",
-            "files": [
-                { "name": "a.png", "type": "image/png", "size": 2 },
-                { "name": "b.png", "type": "image/png", "size": 1 },
-                { "name": "c.png", "type": "image/png", "size": u64::MAX }
-            ],
-            "uris": ["file:///tmp/a.png"]
-        }),
+    let (mut json, bytes) = pasted(
+        "a",
+        "",
+        json!([
+            { "name": "a.png", "type": "image/png", "size": 2 },
+            { "name": "b.png", "type": "image/png", "size": 1 }
+        ]),
         &[1, 2, 3],
     );
+    json["uris"] = json!(["file:///tmp/a.png"]);
+    let files = paste(&json, &bytes);
     let parts: Vec<_> = files
         .files
         .iter()
         .map(|f| (f.name.as_str(), f.data.clone()))
         .collect();
-    // The third file's size runs past the bytes (and past `usize`): it ends
-    // the files.
+    assert_eq!(files.text, "a");
     assert_eq!(parts, [("a.png", vec![1, 2]), ("b.png", vec![3])]);
     assert_eq!(files.uris, ["file:///tmp/a.png"]);
+}
+
+/// A size that is no whole number, or past the bytes (past 32 bits too,
+/// where wasm32's `usize` would wrap it), ends the paste there: no file is
+/// made of it, nor of what follows.
+#[test]
+fn a_paste_part_of_a_bad_size_ends_the_paste() {
+    use crate::event::paste;
+
+    let names = |files: &[(&str, serde_json::Value)]| {
+        let (json, bytes) = pasted(
+            "t",
+            "",
+            files
+                .iter()
+                .map(|(name, size)| json!({ "name": name, "type": "image/png", "size": size }))
+                .collect(),
+            &[0xAA, 0xBB, 0xCC],
+        );
+        let pasted = paste(&json, &bytes);
+        assert_eq!(pasted.text, "t");
+        pasted.files.into_iter().map(|f| f.name).collect::<Vec<_>>()
+    };
+    let two = json!(2);
+    for bad in [
+        json!((1u64 << 32) + 1),
+        json!(1u64 << 32),
+        json!(u64::MAX),
+        json!(-1),
+        json!(1.5),
+        json!("1"),
+        serde_json::Value::Null,
+        json!(4),
+    ] {
+        assert_eq!(
+            names(&[("bad", bad.clone()), ("next", two.clone())]),
+            Vec::<String>::new(),
+            "{bad}"
+        );
+        assert_eq!(
+            names(&[("ok", json!(1)), ("bad", bad.clone())]),
+            ["ok"],
+            "{bad}"
+        );
+    }
+    // A file without a size is no file either.
+    let (json, bytes) = pasted("t", "", json!([{ "name": "x", "type": "image/png" }]), &[1]);
+    assert!(paste(&json, &bytes).files.is_empty());
+    // A flavor's size past the bytes or past 32 bits: nothing from there on.
+    let bad_text = paste(
+        &json!({ "textBytes": (1u64 << 32) + 1, "htmlBytes": 0 }),
+        b"abc",
+    );
+    assert!(bad_text.text.is_empty() && bad_text.html.is_empty());
+    let bad_html = paste(&json!({ "textBytes": 1, "htmlBytes": 9 }), b"abc");
+    assert_eq!((bad_html.text.as_str(), bad_html.html.as_str()), ("a", ""));
+}
+
+/// A flavor past its limit is dropped before it is copied; the other
+/// flavor stays. `nsh.js` drops it first with the same limits.
+#[test]
+fn a_flavor_past_its_limit_is_dropped_and_the_other_kept() {
+    use crate::event::paste;
+    use nsh_core::PasteEvent;
+
+    let over = "x".repeat(PasteEvent::HTML_LIMIT + 1);
+    let (json, bytes) = pasted("kept", &over, json!([]), &[]);
+    let html_over = paste(&json, &bytes);
+    assert_eq!((html_over.text.as_str(), html_over.html.len()), ("kept", 0));
+    let (json, bytes) = pasted(&over, "<b>kept</b>", json!([]), &[]);
+    let text_over = paste(&json, &bytes);
+    assert_eq!(
+        (text_over.text.len(), text_over.html.as_str()),
+        (0, "<b>kept</b>")
+    );
+    drop((json, bytes, over));
+
+    let source = include_str!("../../web/nsh.js");
+    let limit = |name: &str| {
+        let line = source
+            .lines()
+            .find(|l| l.starts_with(&format!("const {name} = ")))
+            .unwrap_or_else(|| panic!("nsh.js has no {name}"));
+        line[name.len() + 9..]
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse::<usize>()
+            .unwrap()
+    };
+    assert_eq!(limit("PASTE_HTML_LIMIT"), PasteEvent::HTML_LIMIT);
+    assert_eq!(limit("PASTE_TEXT_LIMIT"), PasteEvent::TEXT_LIMIT);
 }

@@ -95,6 +95,12 @@ export function elementTag(props) {
 }
 
 /** How far a refreshable scroll view is pulled to refresh, and the room its spinner takes while refreshing (as on Linux and macOS), unless the app draws its own indicator (`refreshIndicator`: its height is both). */
+// The longest pasted HTML and text `onPaste` carries, in UTF-16 code units
+// (a string's `length`): `nsh_core::PasteEvent::HTML_LIMIT` and `TEXT_LIMIT`
+// (`tests/text` checks they match). A longer flavor is dropped here, before
+// it is encoded or copied into WebAssembly's memory.
+const PASTE_HTML_LIMIT = 144_004_096;
+const PASTE_TEXT_LIMIT = 144_004_096;
 const REFRESH_PULL = 64;
 const REFRESH_SPACE = 56;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
@@ -5713,33 +5719,37 @@ class Player {
   /** A paste into a field: what the clipboard holds (`onPaste`, the files'
    * bytes handed to WebAssembly as they are), and the field's own paste
    * of the text unless `pasteBehavior` is `"report"`. The browser gives the
-   * clipboard only to this event, the user's paste. */
+   * clipboard only to this event, the user's paste. Its text and HTML cross
+   * as UTF-8 bytes before the files' (never inside the JSON, whose escapes
+   * could outgrow a string), each dropped past its limit. */
   pasted(el, e) {
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
     const data = e.clipboardData;
-    const text = data?.getData("text/plain") ?? "";
-    const html = data?.getData("text/html") ?? "";
+    let text = data?.getData("text/plain") ?? "";
+    let html = data?.getData("text/html") ?? "";
+    if (text.length > PASTE_TEXT_LIMIT) text = "";
+    if (html.length > PASTE_HTML_LIMIT) html = "";
     const files = [...(data?.files ?? [])];
     // A file manager's files are local paths the page cannot read: their
     // `file:` URLs, when the browser lists them.
     const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
     Promise.all(files.map((f) => f.arrayBuffer())).then((buffers) => {
-      const size = buffers.reduce((n, b) => n + b.byteLength, 0);
-      const bytes = new Uint8Array(size);
+      const parts = [encoder.encode(text), encoder.encode(html), ...buffers.map((b) => new Uint8Array(b))];
+      const bytes = new Uint8Array(parts.reduce((n, b) => n + b.byteLength, 0));
       let at = 0;
-      for (const b of buffers) {
-        bytes.set(new Uint8Array(b), at);
+      for (const b of parts) {
+        bytes.set(b, at);
         at += b.byteLength;
       }
       const json = JSON.stringify({
-        text,
-        html,
+        textBytes: parts[0].byteLength,
+        htmlBytes: parts[1].byteLength,
         files: files.map((f, i) => ({ name: f.name || "image.png", type: f.type, size: buffers[i].byteLength })),
         uris,
       });
       this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_paste(el._id, jp, jl, bp, bl)));
-    });
+    }).catch((err) => console.warn("nsh: a paste could not be read", err));
   }
 
   /** `onCaretMove` while the field has the focus, if its caret moved. */

@@ -36,8 +36,14 @@ p.wasm = new Proxy({
   memory,
   nsh_alloc(len) { if (next + len > memory.buffer.byteLength) next = 8; const at = next; next += len + 8; return at; },
   nsh_dealloc() {},
+  // As \`event::paste\` reads it: the JSON of sizes, then the text and
+  // the HTML as UTF-8 before the files' bytes.
   nsh_paste(id, jp, jl, bp, bl) {
-    pastes.push({ id, json: JSON.parse(new TextDecoder().decode(bytes(jp, jl))), bytes: bl });
+    const json = JSON.parse(new TextDecoder().decode(bytes(jp, jl)));
+    const all = bytes(bp, bl);
+    const text = new TextDecoder().decode(all.subarray(0, json.textBytes));
+    const html = new TextDecoder().decode(all.subarray(json.textBytes, json.textBytes + json.htmlBytes));
+    pastes.push({ id, json: { ...json, text, html }, bytes: bl - json.textBytes - json.htmlBytes, at: performance.now() });
     return -1;
   },
 }, { get: (target, name) => target[name] ?? (() => -1) });
@@ -131,6 +137,17 @@ async function launch() {
   };
 }
 
+/** nsh.js with pasted flavors limited to `limit` UTF-16 code units. */
+function limited(nsh, limit) {
+  let out = nsh;
+  for (const name of ["PASTE_HTML_LIMIT", "PASTE_TEXT_LIMIT"]) {
+    const line = `const ${name} = 144_004_096;`;
+    assert.ok(out.includes(line), `nsh.js declares ${line}`);
+    out = out.replace(line, `const ${name} = ${limit};`);
+  }
+  return out;
+}
+
 test("a paste reaches nsh_paste once with its text and HTML together", { skip: !chromium }, async () => {
   const nsh = await readFile(new URL("./nsh.js", import.meta.url), "utf8");
   const server = createServer((req, res) => {
@@ -180,6 +197,59 @@ test("a paste reaches nsh_paste once with its text and HTML together", { skip: !
     seen = await pasted(3);
     assert.equal(seen.length, 3, JSON.stringify(seen));
     assert.deepEqual([seen[2].json.text, seen[2].json.html], ["plain", ""]);
+
+    // Quotes, backslashes and control characters cross as bytes, as written.
+    const awkward = '"\\\u0001'.repeat(4) + " é";
+    await write({ "text/plain": awkward, "text/html": `<p title='"'>${awkward}</p>` });
+    seen = await pasted(4);
+    assert.equal(seen[3].json.text, awkward);
+    assert.ok(seen[3].json.html.includes(awkward), seen[3].json.html);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+// The limits, scaled down to 16 code units in a copy of nsh.js: a flavor
+// past its limit is dropped in the page, the other crosses whole.
+test("a pasted flavor past its limit is dropped before it crosses, the other kept", { skip: !chromium }, async () => {
+  const nsh = await readFile(new URL("./nsh.js", import.meta.url), "utf8");
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(host(limited(nsh, 16)));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = await launch();
+  try {
+    await browser.send("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+    const page = await browser.open(`${origin}/`);
+    await page.until("window.__ready === true");
+    await page.click(100, 100);
+    await page.until("document.activeElement?.classList.contains('nsh-field')");
+    // Direct paste events with a DataTransfer of exact flavors (the
+    // clipboard's own paste wraps HTML in more markup): the length checked
+    // is the one the page reads.
+    const paste = (text, html) => page.evaluate(`(() => {
+      const data = new DataTransfer();
+      if (${JSON.stringify(text)} !== null) data.setData("text/plain", ${JSON.stringify(text)});
+      if (${JSON.stringify(html)} !== null) data.setData("text/html", ${JSON.stringify(html)});
+      document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    const at = (n) => page.until(`window.__pastes.length >= ${n}`).then(() => page.evaluate(`window.__pastes[${n - 1}].json`));
+    const sixteen = "<b>0123456789</b>"; // 17 code units
+    assert.equal(sixteen.length, 17);
+    await paste("kept", sixteen);
+    assert.deepEqual(await at(1), { textBytes: 4, htmlBytes: 0, files: [], uris: [], text: "kept", html: "" });
+    await paste("kept", sixteen.slice(1));
+    assert.deepEqual([(await at(2)).text, (await at(2)).html], ["kept", sixteen.slice(1)]);
+    // Code units, not bytes: 16 of "é" (32 bytes) fit, 17 do not.
+    await paste("é".repeat(16), "<i>x</i>");
+    assert.deepEqual([(await at(3)).text, (await at(3)).html], ["é".repeat(16), "<i>x</i>"]);
+    await paste("é".repeat(17), "<i>x</i>");
+    assert.deepEqual([(await at(4)).text, (await at(4)).html], ["", "<i>x</i>"]);
   } finally {
     await browser.close();
     server.close();

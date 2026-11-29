@@ -1254,10 +1254,10 @@ pub unsafe extern "C" fn nsh_event(
     send(|app| app.control.dispatch_event(id, kind, payload))
 }
 
-/// `onPaste` of input `id`: what the user pasted, as JSON `{ text, html,
-/// files: [{ name, type, size }], uris }` and the files' bytes one after the
-/// other (they never cross as JS strings), read from one `paste` event
-/// ([`event::paste`]).
+/// `onPaste` of input `id`: what the user pasted, read from one `paste`
+/// event, as JSON `{ textBytes, htmlBytes, files: [{ name, type, size }],
+/// uris }` and its text, HTML and files' bytes one after the other (they
+/// never cross as JS strings; [`event::paste`]).
 ///
 /// # Safety
 ///
