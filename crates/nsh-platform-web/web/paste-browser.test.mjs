@@ -55,6 +55,9 @@ p.root.append(el);
 p.op_in([, 2, { multiline: true, editable: true, placeholder: "", pasteInserts: false, autoCorrect: false, autoCapitalize: "none" }, ""]);
 p.op_e([, 2, ["onPaste"]]);
 window.__pastes = pastes;
+const warn = console.warn;
+window.__warnings = [];
+console.warn = (...args) => { window.__warnings.push(args.map((a) => typeof a === "string" ? a : JSON.stringify(a)).join(" ")); warn(...args); };
 window.__ready = true;
 </script>`;
 }
@@ -139,11 +142,19 @@ async function launch() {
 
 /** nsh.js with pasted flavors limited to `limit` UTF-16 code units. */
 function limited(nsh, limit) {
+  const limits = {
+    PASTE_HTML_LIMIT: ["144_004_096", limit],
+    PASTE_TEXT_LIMIT: ["144_004_096", limit],
+    PASTE_FILES_LIMIT: ["100", 2],
+    PASTE_FILE_BYTES_LIMIT: ["83_886_080", 8],
+    PASTE_URIS_LIMIT: ["10_000", 2],
+    PASTE_URI_UNITS_LIMIT: ["1_048_576", 32],
+  };
   let out = nsh;
-  for (const name of ["PASTE_HTML_LIMIT", "PASTE_TEXT_LIMIT"]) {
-    const line = `const ${name} = 144_004_096;`;
+  for (const [name, [real, small]] of Object.entries(limits)) {
+    const line = `const ${name} = ${real};`;
     assert.ok(out.includes(line), `nsh.js declares ${line}`);
-    out = out.replace(line, `const ${name} = ${limit};`);
+    out = out.replace(line, `const ${name} = ${small};`);
   }
   return out;
 }
@@ -210,9 +221,10 @@ test("a paste reaches nsh_paste once with its text and HTML together", { skip: !
   }
 });
 
-// The limits, scaled down to 16 code units in a copy of nsh.js: a flavor
-// past its limit is dropped in the page, the other crosses whole.
-test("a pasted flavor past its limit is dropped before it crosses, the other kept", { skip: !chromium }, async () => {
+// The limits, scaled down in a copy of nsh.js (16 code units a flavor, 2
+// files of 8 bytes, 2 URLs of 32 code units): what is past them is left out
+// in the page and reported (`dropped`, a console warning), the rest crosses.
+test("what a paste holds past its limits is left out before it crosses, and reported", { skip: !chromium }, async () => {
   const nsh = await readFile(new URL("./nsh.js", import.meta.url), "utf8");
   const server = createServer((req, res) => {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -242,7 +254,12 @@ test("a pasted flavor past its limit is dropped before it crosses, the other kep
     const sixteen = "<b>0123456789</b>"; // 17 code units
     assert.equal(sixteen.length, 17);
     await paste("kept", sixteen);
-    assert.deepEqual(await at(1), { textBytes: 4, htmlBytes: 0, files: [], uris: [], text: "kept", html: "" });
+    assert.deepEqual(await at(1), {
+      textBytes: 4, htmlBytes: 0, files: [], uris: [], text: "kept", html: "",
+      dropped: { text: false, html: true, files: 0, uris: 0 },
+    });
+    assert.equal(await page.evaluate("window.__warnings.length"), 1);
+    assert.match(await page.evaluate("window.__warnings[0]"), /left out:.*"html":true/);
     await paste("kept", sixteen.slice(1));
     assert.deepEqual([(await at(2)).text, (await at(2)).html], ["kept", sixteen.slice(1)]);
     // Code units, not bytes: 16 of "é" (32 bytes) fit, 17 do not.
@@ -250,6 +267,43 @@ test("a pasted flavor past its limit is dropped before it crosses, the other kep
     assert.deepEqual([(await at(3)).text, (await at(3)).html], ["é".repeat(16), "<i>x</i>"]);
     await paste("é".repeat(17), "<i>x</i>");
     assert.deepEqual([(await at(4)).text, (await at(4)).html], ["", "<i>x</i>"]);
+    assert.deepEqual((await at(4)).dropped, { text: true, html: false, files: 0, uris: 0 });
+    assert.equal(await page.evaluate("window.__warnings.length"), 2);
+
+    // Files (2 of them, 8 bytes together) and file: URLs (2 of them, 32 code
+    // units together): the first that does not fit and those after it are
+    // left out, by their size, before their bytes are read.
+    await page.evaluate(`(() => {
+      const data = new DataTransfer();
+      for (const [name, size] of [["a.png", 3], ["b.png", 5], ["c.png", 1]]) {
+        data.items.add(new File([new Uint8Array(size)], name, { type: "image/png" }));
+      }
+      data.setData("text/uri-list", "file:///a\\r\\n# comment\\nfile:///b\\nfile:///c\\nfile:///d");
+      document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    const parts = await at(5);
+    assert.deepEqual(parts.files.map((f) => [f.name, f.size]), [["a.png", 3], ["b.png", 5]]);
+    assert.deepEqual(parts.uris, ["file:///a", "file:///b"]);
+    assert.deepEqual(parts.dropped, { text: false, html: false, files: 1, uris: 2 });
+    await page.evaluate(`(() => {
+      const data = new DataTransfer();
+      data.items.add(new File([new Uint8Array(9)], "big.png", { type: "image/png" }));
+      data.setData("text/uri-list", "file:///" + "x".repeat(30));
+      document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    const big = await at(6);
+    assert.deepEqual([big.files, big.uris, big.dropped], [[], [], { text: false, html: false, files: 1, uris: 1 }]);
+    // A lone surrogate in a URL crosses as U+FFFD: the JSON stays valid for
+    // serde_json (which refuses "\\ud800"), and the paste is not lost.
+    await page.evaluate(`(() => {
+      const data = new DataTransfer();
+      data.setData("text/uri-list", "file:///a\\uD800");
+      document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    assert.deepEqual((await at(7)).uris, ["file:///a\uFFFD"]);
   } finally {
     await browser.close();
     server.close();

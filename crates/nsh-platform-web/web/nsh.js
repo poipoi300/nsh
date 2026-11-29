@@ -94,13 +94,46 @@ export function elementTag(props) {
   return "div";
 }
 
-/** How far a refreshable scroll view is pulled to refresh, and the room its spinner takes while refreshing (as on Linux and macOS), unless the app draws its own indicator (`refreshIndicator`: its height is both). */
-// The longest pasted HTML and text `onPaste` carries, in UTF-16 code units
-// (a string's `length`): `nsh_core::PasteEvent::HTML_LIMIT` and `TEXT_LIMIT`
-// (`tests/text` checks they match). A longer flavor is dropped here, before
-// it is encoded or copied into WebAssembly's memory.
+// What `onPaste` carries at most: `nsh_core::PasteEvent`'s `*_LIMIT`s
+// (`tests/text` checks they match). The text and the HTML in UTF-16 code
+// units (a string's `length`); the files in number and bytes (their `size`,
+// read before their bytes); the `file:` URLs in number and code units. What
+// is past them is left out here, before it is encoded or copied into
+// WebAssembly's memory, and reported (`dropped`).
 const PASTE_HTML_LIMIT = 144_004_096;
 const PASTE_TEXT_LIMIT = 144_004_096;
+const PASTE_FILES_LIMIT = 100;
+const PASTE_FILE_BYTES_LIMIT = 83_886_080;
+const PASTE_URIS_LIMIT = 10_000;
+const PASTE_URI_UNITS_LIMIT = 1_048_576;
+
+/** `s` with lone surrogates replaced (U+FFFD), so it survives JSON. */
+const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : s);
+
+/** The `file:` URLs of a paste's `text/uri-list` within the limits, and
+ * how many were left out (the first that did not fit and those after it).
+ * Lines are found with `indexOf`, so URLs past the limits make no strings. */
+function pastedUris(list) {
+  const uris = [];
+  let units = 0;
+  let dropped = 0;
+  for (let at = 0; at < list.length; ) {
+    let end = list.indexOf("\n", at);
+    if (end < 0) end = list.length;
+    const lineEnd = end > at && list.charCodeAt(end - 1) === 13 ? end - 1 : end;
+    if (list.startsWith("file:", at)) {
+      const length = lineEnd - at;
+      if (dropped === 0 && uris.length < PASTE_URIS_LIMIT && units + length <= PASTE_URI_UNITS_LIMIT) {
+        uris.push(wellFormed(list.slice(at, lineEnd)));
+        units += length;
+      } else dropped++;
+    }
+    at = end + 1;
+  }
+  return [uris, dropped];
+}
+
+/** How far a refreshable scroll view is pulled to refresh, and the room its spinner takes while refreshing (as on Linux and macOS), unless the app draws its own indicator (`refreshIndicator`: its height is both). */
 const REFRESH_PULL = 64;
 const REFRESH_SPACE = 56;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
@@ -5728,12 +5761,24 @@ class Player {
     const data = e.clipboardData;
     let text = data?.getData("text/plain") ?? "";
     let html = data?.getData("text/html") ?? "";
-    if (text.length > PASTE_TEXT_LIMIT) text = "";
-    if (html.length > PASTE_HTML_LIMIT) html = "";
-    const files = [...(data?.files ?? [])];
+    const dropped = { text: text.length > PASTE_TEXT_LIMIT, html: html.length > PASTE_HTML_LIMIT, files: 0, uris: 0 };
+    if (dropped.text) text = "";
+    if (dropped.html) html = "";
+    const files = [];
+    let fileBytes = 0;
+    for (const f of data?.files ?? []) {
+      if (!dropped.files && files.length < PASTE_FILES_LIMIT && fileBytes + f.size <= PASTE_FILE_BYTES_LIMIT) {
+        files.push(f);
+        fileBytes += f.size;
+      } else dropped.files++;
+    }
     // A file manager's files are local paths the page cannot read: their
     // `file:` URLs, when the browser lists them.
-    const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
+    const [uris, urisDropped] = pastedUris(data?.getData("text/uri-list") ?? "");
+    dropped.uris = urisDropped;
+    if (dropped.text || dropped.html || dropped.files || dropped.uris) {
+      console.warn("nsh: a paste was past its limits; left out:", dropped);
+    }
     Promise.all(files.map((f) => f.arrayBuffer())).then((buffers) => {
       const parts = [encoder.encode(text), encoder.encode(html), ...buffers.map((b) => new Uint8Array(b))];
       const bytes = new Uint8Array(parts.reduce((n, b) => n + b.byteLength, 0));
@@ -5745,8 +5790,9 @@ class Player {
       const json = JSON.stringify({
         textBytes: parts[0].byteLength,
         htmlBytes: parts[1].byteLength,
-        files: files.map((f, i) => ({ name: f.name || "image.png", type: f.type, size: buffers[i].byteLength })),
+        files: files.map((f, i) => ({ name: wellFormed(f.name || "image.png"), type: wellFormed(f.type), size: buffers[i].byteLength })),
         uris,
+        dropped,
       });
       this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_paste(el._id, jp, jl, bp, bl)));
     }).catch((err) => console.warn("nsh: a paste could not be read", err));

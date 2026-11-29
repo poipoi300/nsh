@@ -985,7 +985,11 @@ scroll events postpone it, and the browser's `scrollend` cancels it.
   flavor longer than `PasteEvent::TEXT_LIMIT` / `HTML_LIMIT` (144,004,096 UTF-16 code units; `PASTE_TEXT_LIMIT` /
   `PASTE_HTML_LIMIT` in `nsh.js`, which `tests/text` checks) is dropped in the page before it is encoded or copied
   into the module's memory; `event::paste` checks again, and a part whose size is no whole number or runs past the
-  bytes ends the paste there.
+  bytes ends the paste there. Files are kept in order while they fit `PasteEvent::FILES_LIMIT` (100) and
+  `FILE_BYTES_LIMIT` (80 MiB, by their `size`, before their bytes are read), `file:` URLs while they fit `URIS_LIMIT`
+  (10,000) and `URI_UNITS_LIMIT` (1 Mi code units, lines found without making strings of the rest); URLs and file
+  names cross well-formed (a lone surrogate as U+FFFD), so their JSON always parses. What was left out is
+  `PasteEvent::dropped` (`onPaste`'s `dropped`) and a console warning, so an app can say the paste was too large.
 - **Images**: `<img>` with `object-fit` (`center` is `scale-down`; SVG files too: the browser draws them, so the
   runtime links no SVG renderer and `tintColor`'s mask works on them as on bitmaps), `placeholder` as a second
   image until the load (faded over `fadeDuration`), `blurRadius` as a CSS blur, a failed image hidden

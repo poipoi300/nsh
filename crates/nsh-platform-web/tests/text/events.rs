@@ -301,12 +301,14 @@ fn a_flavor_past_its_limit_is_dropped_and_the_other_kept() {
     let (json, bytes) = pasted("kept", &over, json!([]), &[]);
     let html_over = paste(&json, &bytes);
     assert_eq!((html_over.text.as_str(), html_over.html.len()), ("kept", 0));
+    assert!(html_over.dropped.html && !html_over.dropped.text);
     let (json, bytes) = pasted(&over, "<b>kept</b>", json!([]), &[]);
     let text_over = paste(&json, &bytes);
     assert_eq!(
         (text_over.text.len(), text_over.html.as_str()),
         (0, "<b>kept</b>")
     );
+    assert!(text_over.dropped.text && !text_over.dropped.html);
     drop((json, bytes, over));
 
     let source = include_str!("../../web/nsh.js");
@@ -323,4 +325,62 @@ fn a_flavor_past_its_limit_is_dropped_and_the_other_kept() {
     };
     assert_eq!(limit("PASTE_HTML_LIMIT"), PasteEvent::HTML_LIMIT);
     assert_eq!(limit("PASTE_TEXT_LIMIT"), PasteEvent::TEXT_LIMIT);
+    assert_eq!(limit("PASTE_FILES_LIMIT"), PasteEvent::FILES_LIMIT);
+    assert_eq!(
+        limit("PASTE_FILE_BYTES_LIMIT"),
+        PasteEvent::FILE_BYTES_LIMIT
+    );
+    assert_eq!(limit("PASTE_URIS_LIMIT"), PasteEvent::URIS_LIMIT);
+    assert_eq!(limit("PASTE_URI_UNITS_LIMIT"), PasteEvent::URI_UNITS_LIMIT);
+}
+
+/// What the page reports it left out reaches the core; files and URLs past
+/// their limits that reach `event::paste` anyway are left out there and
+/// reported too.
+#[test]
+fn a_paste_reports_what_was_left_out() {
+    use crate::event::paste;
+    use nsh_core::PasteEvent;
+
+    let (mut json, bytes) = pasted("", "", json!([]), &[]);
+    json["dropped"] = json!({ "text": true, "html": false, "files": 2, "uris": 7 });
+    let reported = paste(&json, &bytes);
+    assert!(reported.dropped.text && !reported.dropped.html);
+    assert_eq!((reported.dropped.files, reported.dropped.uris), (2, 7));
+    // Nothing left out: nothing reported, and a bad report is none.
+    let (json, bytes) = pasted("t", "", json!([]), &[]);
+    assert!(!paste(&json, &bytes).dropped.any());
+    let (mut json, bytes) = pasted("t", "", json!([]), &[]);
+    json["dropped"] = json!({ "text": "yes", "files": -1 });
+    assert!(!paste(&json, &bytes).dropped.any());
+
+    // More files than the limit: the first FILES_LIMIT kept.
+    let many: Vec<_> = (0..PasteEvent::FILES_LIMIT + 3)
+        .map(|i| json!({ "name": format!("{i}.png"), "type": "image/png", "size": 1 }))
+        .collect();
+    let (json, bytes) = pasted("", "", many.into(), &[7; PasteEvent::FILES_LIMIT + 3]);
+    let files = paste(&json, &bytes);
+    assert_eq!(files.files.len(), PasteEvent::FILES_LIMIT);
+    assert_eq!(files.dropped.files, 3);
+    // More bytes than the limit: the file that crosses it and those after.
+    let half = PasteEvent::FILE_BYTES_LIMIT / 2 + 1;
+    let (json, bytes) = pasted(
+        "",
+        "",
+        json!([
+            { "name": "a", "type": "x", "size": half },
+            { "name": "b", "type": "x", "size": half },
+            { "name": "c", "type": "x", "size": 1 }
+        ]),
+        &vec![0; 2 * half + 1],
+    );
+    let big = paste(&json, &bytes);
+    assert_eq!(big.files.len(), 1);
+    assert_eq!(big.dropped.files, 2);
+    // More URLs than the limit.
+    let (mut json, bytes) = pasted("", "", json!([]), &[]);
+    json["uris"] = vec!["file:///a"; PasteEvent::URIS_LIMIT + 4].into();
+    let uris = paste(&json, &bytes);
+    assert_eq!(uris.uris.len(), PasteEvent::URIS_LIMIT);
+    assert_eq!(uris.dropped.uris, 4);
 }

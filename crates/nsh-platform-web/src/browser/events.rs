@@ -188,6 +188,15 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
                 ("html", Value::string(&paste.html)?),
                 ("files", Value::array(files)?),
                 ("uris", strings(&paste.uris)?),
+                (
+                    "dropped",
+                    object([
+                        ("text", boolean(paste.dropped.text)),
+                        ("html", boolean(paste.dropped.html)),
+                        ("files", number(paste.dropped.files as f64)),
+                        ("uris", number(paste.dropped.uris as f64)),
+                    ])?,
+                ),
             ])?
         }
         EventPayload::Picked { id, .. }

@@ -1256,7 +1256,7 @@ pub unsafe extern "C" fn nsh_event(
 
 /// `onPaste` of input `id`: what the user pasted, read from one `paste`
 /// event, as JSON `{ textBytes, htmlBytes, files: [{ name, type, size }],
-/// uris }` and its text, HTML and files' bytes one after the other (they
+/// uris, dropped }` and its text, HTML and files' bytes one after the other (they
 /// never cross as JS strings; [`event::paste`]).
 ///
 /// # Safety

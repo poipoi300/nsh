@@ -11,22 +11,40 @@ use nsh_core::{
 };
 
 /// A paste as `nsh_paste` gets it: `value`, the JSON `{ textBytes,
-/// htmlBytes, files: [{ name, type, size }], uris }` `web/nsh.js` makes of
+/// htmlBytes, files: [{ name, type, size }], uris, dropped: { text, html,
+/// files, uris } }` `web/nsh.js` makes of
 /// one `paste` event's `clipboardData`, and `bytes`: its plain text and its
 /// HTML as UTF-8, then the files' bytes, one after the other. The flavors
 /// stay as the browser gave them, together (the HTML untrusted, unread
 /// here); either one past its limit ([`nsh_core::PasteEvent::TEXT_LIMIT`],
-/// [`nsh_core::PasteEvent::HTML_LIMIT`]) is dropped before it is copied. A
-/// size that is not a whole number, or runs past `bytes`, ends the paste
-/// there: what follows it is left out.
+/// [`nsh_core::PasteEvent::HTML_LIMIT`]) is dropped before it is copied, as
+/// are files and URLs past theirs, and `dropped` (what the page left out
+/// already, then what was left out here) says so. A size that is not a
+/// whole number, or runs past `bytes`, ends the paste there: what follows
+/// it is left out.
 pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteEvent {
+    use nsh_core::PasteEvent;
     let text = |v: &serde_json::Value, k: &str| {
         v.get(k)
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_owned()
     };
-    let mut paste = nsh_core::PasteEvent::default();
+    let mut paste = PasteEvent::default();
+    // What the page left out already.
+    let reported = value.get("dropped");
+    let flag = |k: &str| reported.and_then(|d| d.get(k)).and_then(|v| v.as_bool()) == Some(true);
+    let count = |k: &str| {
+        reported
+            .and_then(|d| d.get(k))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    };
+    paste.dropped.text = flag("text");
+    paste.dropped.html = flag("html");
+    paste.dropped.files = count("files");
+    paste.dropped.uris = count("uris");
     paste.uris = value
         .get("uris")
         .and_then(|u| u.as_array())
@@ -34,24 +52,34 @@ pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteE
         .flatten()
         .filter_map(|u| u.as_str().map(str::to_owned))
         .collect();
+    paste.bound_uris();
     let mut rest = bytes;
     let Some(plain) = flavor(value, &mut rest, "textBytes") else {
         return paste;
     };
-    paste.text = bounded(plain, nsh_core::PasteEvent::TEXT_LIMIT);
+    match bounded(plain, PasteEvent::TEXT_LIMIT) {
+        Some(plain) => paste.text = plain,
+        None => paste.dropped.text = true,
+    }
     let Some(html) = flavor(value, &mut rest, "htmlBytes") else {
         return paste;
     };
-    paste.html = bounded(html, nsh_core::PasteEvent::HTML_LIMIT);
-    for file in value
-        .get("files")
-        .and_then(|f| f.as_array())
-        .into_iter()
-        .flatten()
-    {
+    match bounded(html, PasteEvent::HTML_LIMIT) {
+        Some(html) => paste.html = html,
+        None => paste.dropped.html = true,
+    }
+    let files = value.get("files").and_then(|f| f.as_array());
+    let mut file_bytes = 0usize;
+    for (index, file) in files.into_iter().flatten().enumerate() {
         let Some(part) = file.get("size").and_then(|size| take(&mut rest, size)) else {
             break;
         };
+        file_bytes = file_bytes.saturating_add(part.len());
+        if index >= PasteEvent::FILES_LIMIT || file_bytes > PasteEvent::FILE_BYTES_LIMIT {
+            // This file and those after it: the page sent more than it may.
+            paste.dropped.files += files.map_or(0, Vec::len) - index;
+            break;
+        }
         paste.files.push(nsh_core::PastedFile::new(
             text(file, "name"),
             text(file, "type"),
@@ -84,14 +112,10 @@ fn take<'a>(rest: &mut &'a [u8], size: &serde_json::Value) -> Option<&'a [u8]> {
     Some(part)
 }
 
-/// `text` as an owned string, or empty when it is longer than `limit` UTF-16
-/// code units.
-fn bounded(text: &str, limit: usize) -> String {
-    if nsh_core::PasteEvent::flavor_fits(text, limit) {
-        text.to_owned()
-    } else {
-        String::new()
-    }
+/// `text` as an owned string, or `None` when it is longer than `limit`
+/// UTF-16 code units.
+fn bounded(text: &str, limit: usize) -> Option<String> {
+    nsh_core::PasteEvent::flavor_fits(text, limit).then(|| text.to_owned())
 }
 
 /// `value`, the JSON payload of a `kind` event, as the core takes it.
