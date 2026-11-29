@@ -304,6 +304,49 @@ test("what a paste holds past its limits is left out before it crosses, and repo
       return true;
     })()`);
     assert.deepEqual((await at(7)).uris, ["file:///a\uFFFD"]);
+
+    // Files whose `size` is no count of their bytes (review round 3): a
+    // page script can hand the listener any object. A size below zero is
+    // past the limit, as are the files after it; bytes read past the limit
+    // whatever the size said are left out before they cross. Each is
+    // reported.
+    const lying = (sizes) => page.evaluate(`(() => {
+      const files = ${JSON.stringify(sizes)}.map(([name, real, said]) => {
+        const f = new File([new Uint8Array(real).fill(7)], name, { type: "image/png" });
+        Object.defineProperty(f, "size", { value: said });
+        return f;
+      });
+      const e = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(e, "clipboardData", { value: { getData: () => "", files } });
+      document.activeElement.dispatchEvent(e);
+      return true;
+    })()`);
+    const warned = () => page.evaluate("window.__warnings.length");
+    let warnings = await warned();
+    await lying([["neg.png", 9, -5], ["ok.png", 3, 3]]);
+    const negative = await at(8);
+    assert.deepEqual([negative.files, negative.textBytes + negative.htmlBytes], [[], 0]);
+    assert.deepEqual(negative.dropped, { text: false, html: false, files: 2, uris: 0 });
+    assert.equal(await page.evaluate("window.__pastes[7].bytes"), 0);
+    assert.equal(await warned(), ++warnings);
+    await lying([["small.png", 9, 0]]);
+    const small = await at(9);
+    assert.deepEqual([small.files, small.dropped.files], [[], 1]);
+    assert.equal(await page.evaluate("window.__pastes[8].bytes"), 0);
+    assert.equal(await warned(), ++warnings);
+    await lying([["a.png", 3, 3], ["b.png", 6, 1], ["c.png", 1, 1]]);
+    const grown = await at(10);
+    assert.deepEqual(grown.files.map((f) => [f.name, f.size]), [["a.png", 3]]);
+    assert.equal(grown.dropped.files, 2);
+    assert.equal(await page.evaluate("window.__pastes[9].bytes"), 3);
+    assert.equal(await warned(), ++warnings);
+    await lying([["nan.png", 1, Number.NaN], ["str.png", 1, "1"]]);
+    assert.deepEqual((await at(11)).dropped.files, 2);
+    // Left out by its size alone, though its bytes would fit.
+    await lying([["neg.png", 2, -5]]);
+    assert.deepEqual([(await at(12)).files, (await at(12)).dropped.files], [[], 1]);
+    await lying([["str.png", 1, "1"]]);
+    assert.deepEqual([(await at(13)).files, (await at(13)).dropped.files], [[], 1]);
   } finally {
     await browser.close();
     server.close();

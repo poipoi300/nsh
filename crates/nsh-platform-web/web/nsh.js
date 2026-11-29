@@ -5767,19 +5767,32 @@ class Player {
     const files = [];
     let fileBytes = 0;
     for (const f of data?.files ?? []) {
-      if (!dropped.files && files.length < PASTE_FILES_LIMIT && fileBytes + f.size <= PASTE_FILE_BYTES_LIMIT) {
+      // A size that is no count of bytes (negative, NaN, not a number) is
+      // past the limit too.
+      const size = f.size;
+      const sized = Number.isFinite(size) && size >= 0;
+      if (!dropped.files && sized && files.length < PASTE_FILES_LIMIT && fileBytes + size <= PASTE_FILE_BYTES_LIMIT) {
         files.push(f);
-        fileBytes += f.size;
+        fileBytes += size;
       } else dropped.files++;
     }
     // A file manager's files are local paths the page cannot read: their
     // `file:` URLs, when the browser lists them.
     const [uris, urisDropped] = pastedUris(data?.getData("text/uri-list") ?? "");
     dropped.uris = urisDropped;
-    if (dropped.text || dropped.html || dropped.files || dropped.uris) {
-      console.warn("nsh: a paste was past its limits; left out:", dropped);
-    }
-    Promise.all(files.map((f) => f.arrayBuffer())).then((buffers) => {
+    Promise.all(files.map((f) => f.arrayBuffer())).then((read) => {
+      // What was read, checked again: a file's bytes may outgrow its
+      // `size`. The first past the limit and those after it are left out,
+      // before anything is copied into WebAssembly's memory.
+      let readBytes = 0;
+      let kept = read.findIndex((b) => (readBytes += b.byteLength) > PASTE_FILE_BYTES_LIMIT);
+      if (kept < 0) kept = read.length;
+      dropped.files += read.length - kept;
+      const buffers = read.slice(0, kept);
+      files.length = kept;
+      if (dropped.text || dropped.html || dropped.files || dropped.uris) {
+        console.warn("nsh: a paste was past its limits; left out:", dropped);
+      }
       const parts = [encoder.encode(text), encoder.encode(html), ...buffers.map((b) => new Uint8Array(b))];
       const bytes = new Uint8Array(parts.reduce((n, b) => n + b.byteLength, 0));
       let at = 0;
