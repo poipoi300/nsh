@@ -253,7 +253,7 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
 }
 
 /// A focused text control's Rust binding when GTK cannot match its typed
-/// key. The binding must opt in to matching a non-ASCII letter by position.
+/// key. The binding must opt in to matching a non-Latin letter by position.
 pub(crate) fn physical_focus_fallback(
     surface: &Surface,
     window: &gtk::Window,
@@ -311,15 +311,28 @@ pub(crate) fn physical_letter(
     code: &str,
     state: gtk::gdk::ModifierType,
 ) -> Option<Keystroke> {
+    use glib::{Unichar, UnicodeScript, UnicodeType};
+
     let modifiers = crate::input::modifiers(state);
-    if !modifiers.ctrl
-        || modifiers.alt
-        || modifiers.cmd
-        || alt_graph(state)
-        || !keyval
-            .to_unicode()
-            .is_some_and(|key| !key.is_ascii() && key.is_alphabetic())
-    {
+    if !modifiers.ctrl || modifiers.alt || modifiers.cmd || alt_graph(state) {
+        return None;
+    }
+    let key = keyval.to_unicode()?;
+    // Match the pressed character's Unicode script, including on mixed-group layouts.
+    if !matches!(
+        key.unicode_type(),
+        UnicodeType::LowercaseLetter
+            | UnicodeType::ModifierLetter
+            | UnicodeType::OtherLetter
+            | UnicodeType::TitlecaseLetter
+            | UnicodeType::UppercaseLetter
+    ) || matches!(
+        key.script(),
+        UnicodeScript::Latin
+            | UnicodeScript::Common
+            | UnicodeScript::Inherited
+            | UnicodeScript::Unknown
+    ) {
         return None;
     }
     let [letter] = code.strip_prefix("Key")?.as_bytes() else {
@@ -626,11 +639,31 @@ mod tests {
         let state = M::CONTROL_MASK | M::SHIFT_MASK;
         let lookup = |key, code| super::physical_letter(key, code, state);
         assert_eq!(lookup(gtk::gdk::Key::Cyrillic_EM, "KeyV"), Some(expected));
+        for (key, code) in [
+            (GdkKey::agrave, "KeyZ"),
+            (GdkKey::eacute, "KeyW"),
+            (GdkKey::egrave, "KeyT"),
+            (GdkKey::gbreve, "KeyE"),
+        ] {
+            assert_eq!(lookup(key, code), None, "{key:?} on {code}");
+        }
         assert_eq!(lookup(GdkKey::K, "KeyV"), None);
         assert_eq!(lookup(GdkKey::semicolon, "KeyZ"), None);
         assert_eq!(lookup(GdkKey::comma, "KeyM"), None);
         assert_eq!(lookup(GdkKey::dead_acute, "KeyQ"), None);
         assert_eq!(lookup(GdkKey::cent, "KeyC"), None);
+        assert_eq!(
+            lookup(GdkKey::Greek_omega, "KeyV"),
+            Some(stroke("ctrl+shift+v"))
+        );
+        assert_eq!(
+            lookup(GdkKey::hebrew_he, "KeyV"),
+            Some(stroke("ctrl+shift+v"))
+        );
+        assert_eq!(
+            lookup(GdkKey::Arabic_ra, "KeyV"),
+            Some(stroke("ctrl+shift+v"))
+        );
         assert_eq!(
             super::physical_letter(
                 GdkKey::Cyrillic_EM,

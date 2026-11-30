@@ -546,8 +546,8 @@ function regional(locale) {
 /**
  * The key of a key event as `nsh_key` takes it (-1: none): the layout's
  * ASCII letter even with Shift or Option, or an ASCII character typed
- * without those modifiers. Other characters use the US layout's
- * character for the same physical key.
+ * without those modifiers. For letter keys, a reported key falls back to
+ * its physical letter only when the character belongs to a non-Latin script.
  */
 function keyCode(e) {
   // Some IME and webview key events carry no `key`; fall back to `code`.
@@ -559,9 +559,18 @@ function keyCode(e) {
   if (/^[a-z]$/i.test(k)) return k.toLowerCase().charCodeAt(0);
   if (k.length === 1 && !e.shiftKey && !e.altKey && k >= " " && k <= "~") return k.charCodeAt(0);
   const c = e.code ?? "";
-  if (/^Key[A-Z]$/.test(c)) return c.charCodeAt(3) + 32;
+  if (/^Key[A-Z]$/.test(c)) {
+    const unmapped = k === "" || k === "Unidentified";
+    return unmapped || (!e.getModifierState?.("AltGraph") && nonLatinLetter(k))
+      ? c.charCodeAt(3) + 32 : -1;
+  }
   if (/^(Digit|Numpad)[0-9]$/.test(c)) return c.charCodeAt(c.length - 1);
   return CODE_CHARS[c]?.charCodeAt(0) ?? -1;
+}
+
+/** A Unicode letter with a specific script other than Latin. */
+function nonLatinLetter(key) {
+  return /^(?![\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}])\p{L}$/u.test(key);
 }
 
 /** The logical V, or its physical key where the layout has a non-Latin letter. */
@@ -569,7 +578,7 @@ function plainTextPasteKey(e) {
   if (!e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.getModifierState("AltGraph")) return false;
   if (APPLE ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return false;
   if (/^[!-~]$/.test(e.key)) return e.key.toLowerCase() === "v";
-  return e.code === "KeyV" && /^\p{L}$/u.test(e.key);
+  return e.code === "KeyV" && nonLatinLetter(e.key);
 }
 
 const encoder = new TextEncoder();

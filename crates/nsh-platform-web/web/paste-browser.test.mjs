@@ -124,8 +124,8 @@ async function launch() {
         },
         // Ctrl+V as the browser's own paste: a trusted `paste` event with
         // the clipboard's data.
-        async paste({ key = "v", code = "KeyV", shift = false, command = "paste" } = {}) {
-          key = { key, code, windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: 2 | (shift ? 8 : 0) };
+        async paste({ key = "v", code = "KeyV", shift = false, alt = false, command = "paste" } = {}) {
+          key = { key, code, windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: 2 | (shift ? 8 : 0) | (alt ? 1 : 0) };
           await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key, commands: [command] }, sessionId);
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...key }, sessionId);
         },
@@ -407,6 +407,28 @@ test("a trusted paste as plain text marks only its own paste", { skip: !chromium
     await page.paste({ key: "V", shift: true, command: "moveLeft" });
     assert.equal(await page.evaluate("window.__pastes.length"), 6);
     assert.deepEqual(await paste(6), ordinary);
+
+    const layouts = [
+      ["Bépo", "À", "KeyZ", false],
+      ["AZERTY", "M", "Semicolon", false],
+      ["Czech", "Y", "KeyZ", false],
+      ["Turkish F", "Ğ", "KeyE", false],
+      ["Vietnamese", "Ă", "Digit1", false],
+      ["German AltGr", "‚", "KeyV", false, true],
+      ["Dvorak", "K", "KeyV", false],
+      ["accented Latin on KeyV", "É", "KeyV", false],
+      ["Russian", "М", "KeyV", true],
+      ["Greek", "Ω", "KeyV", true],
+      ["Hebrew", "ה", "KeyV", true],
+      ["Arabic (Macintosh)", "ك", "KeyV", true],
+      ["US/Russian, Russian group", "М", "KeyV", true],
+    ];
+    for (const [index, [layout, key, code, usePlain, alt]] of layouts.entries()) {
+      // Supply the layout's DOM key with a trusted paste command. The HTML
+      // flavor distinguishes NSH's plain handling from the ordinary event.
+      assert.deepEqual(await paste(index + 7, { key, code, shift: true, alt }),
+        usePlain ? plain : ordinary, layout);
+    }
   } finally {
     await browser.close();
     server.close();

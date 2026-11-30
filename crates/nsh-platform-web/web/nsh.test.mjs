@@ -2904,6 +2904,24 @@ test("a key event without `key` falls back to its code instead of throwing", () 
   assert.equal(keyCode({ key: "a", code: "KeyA" }), 97);
 });
 
+test("reported Latin keys never fall back to a physical letter", () => {
+  for (const [key, code, shiftKey, expected] of [
+    ["à", "KeyZ", false, -1], // Bépo
+    ["m", "Semicolon", false, 109], // AZERTY
+    ["y", "KeyZ", false, 121], // Czech
+    ["ğ", "KeyE", false, -1], // Turkish F
+    ["Ă", "KeyA", true, -1],
+    [":", "KeyZ", true, -1], // Dvorak
+    ["Dead", "KeyQ", false, -1],
+    ["м", "KeyV", false, 118], // Russian
+    ["ω", "KeyV", false, 118], // Greek
+    ["ה", "KeyV", false, 118], // Hebrew
+    ["ر", "KeyV", false, 118], // Arabic
+  ]) {
+    assert.equal(keyCode({ key, code, shiftKey }), expected, `${key} on ${code}`);
+  }
+});
+
 /** A browser `OffscreenCanvas` whose 2D context records its calls into
  * `log.calls`; `fail` makes `convertToBlob` reject with it (an `Error`, or
  * an error named `failName`); a canvas of more than `limit` pixels draws
