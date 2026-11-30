@@ -60,6 +60,14 @@ function exercise(Player) {
   // (Bépo à on KeyZ) keeps its own meaning and fires no Ctrl+Z.
   check("Greek Ctrl+ζ", "ζ", "KeyZ", {}, "z");
   check("Bépo Ctrl+à", "à", "KeyZ", {}, "z", true);
+  // Shifted Arabic letter keys report ASCII symbols: after an Arabic letter
+  // key they mean their physical letter; after a Latin one (AZERTY, where
+  // Shift+KeyM types ?) they keep their own meaning.
+  check("Arabic Ctrl+ر", "ر", "KeyV", {}, "v");
+  check("Arabic Ctrl+Shift+V", "{", "KeyV", { shiftKey: true }, "v");
+  check("Arabic Ctrl+Shift+Z", "~", "KeyZ", { shiftKey: true }, "z");
+  check("AZERTY Ctrl+a", "a", "KeyQ", {}, "a");
+  check("AZERTY Ctrl+Shift+?", "?", "KeyM", { shiftKey: true }, "m", true);
   const apple = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const altGraph = { altKey: true, modifierAltGraph: true };
   check("AltGr+Q producing @", "@", "KeyQ", altGraph, "q", !apple);
