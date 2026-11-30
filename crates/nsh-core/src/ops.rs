@@ -857,7 +857,7 @@ impl EventPayload {
         }
     }
 
-    /// An `onPaste` payload of fields (`text`; a reported paste with no
+    /// An `onPaste` payload of fields (`text`, `html`, `plain`; a reported paste with no
     /// payload is an empty one) made a [`EventPayload::Paste`], as handlers
     /// read it (`files` and `uris` always there).
     pub fn into_paste(self) -> EventPayload {
@@ -868,6 +868,7 @@ impl EventPayload {
                     match (key, value) {
                         ("text", PayloadValue::Str(text)) => paste.text = text,
                         ("html", PayloadValue::Str(html)) => paste.html = html,
+                        ("plain", PayloadValue::Bool(plain)) => paste.plain = plain,
                         _ => {}
                     }
                 }
@@ -994,7 +995,19 @@ fn units_within(mut units: impl Iterator<Item = u16>, limit: usize) -> bool {
 
 #[cfg(test)]
 mod paste_tests {
-    use super::{PasteEvent, units_within};
+    use super::{EventPayload, PasteEvent, PayloadValue, units_within};
+
+    #[test]
+    fn a_paste_payload_map_preserves_an_explicit_plain_paste() {
+        let payload = EventPayload::Map(vec![
+            ("text", PayloadValue::Str("literal text".into())),
+            ("plain", PayloadValue::Bool(true)),
+        ]);
+        assert_eq!(
+            payload.into_paste(),
+            EventPayload::Paste(Box::new(PasteEvent::plain_text("literal text"))),
+        );
+    }
 
     #[test]
     fn pasted_flavors_are_bounded_in_utf16_code_units() {

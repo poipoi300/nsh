@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use nsh_base::rich_editor::{
+    model::{ResolvedPos, Slice},
     state::{EditorState, PluginSpec, Transaction, TransactionOrigin},
     view::{PASTE_HTML_LIMIT, RichEditorPastedFiles},
 };
@@ -18,6 +19,9 @@ use super::*;
 #[derive(Default)]
 struct Seen {
     pastes: Vec<(String, String)>,
+    text_transforms: Vec<bool>,
+    text_parses: Vec<bool>,
+    slice_transforms: usize,
     dropped: Vec<PasteDropped>,
     origins: Vec<Option<TransactionOrigin>>,
 }
@@ -32,6 +36,27 @@ struct Recorder {
 }
 
 impl PluginSpec for Recorder {
+    fn transform_pasted(&self, _state: &EditorState, slice: Slice) -> Slice {
+        self.seen.lock().unwrap().slice_transforms += 1;
+        slice
+    }
+
+    fn transform_pasted_text(&self, _state: &EditorState, text: String, plain: bool) -> String {
+        self.seen.lock().unwrap().text_transforms.push(plain);
+        text
+    }
+
+    fn clipboard_text_parser(
+        &self,
+        _state: &EditorState,
+        _text: &str,
+        _context: &ResolvedPos,
+        plain: bool,
+    ) -> Option<Slice> {
+        self.seen.lock().unwrap().text_parses.push(plain);
+        None
+    }
+
     fn handle_paste_event(
         &self,
         state: &EditorState,
@@ -244,6 +269,22 @@ fn a_declined_paste_keeps_the_views_html_and_plain_text_pastes() {
     assert_eq!(pastes(&seen).len(), 3);
     let origins = seen.lock().unwrap().origins.clone();
     assert!(origins.iter().all(|o| o == &Some(TransactionOrigin::Paste)));
+}
+
+#[test]
+fn an_explicit_plain_paste_preserves_markdown_syntax_and_sets_the_text_hooks_flag() {
+    let (mut app, seen) = start_recorded(paragraphs(&[""]), false, true);
+    let mut event = PasteEvent::plain_text("# Heading\n\n- **bold**");
+    event.html = "<p><em>html</em></p>".into();
+    app.paste("id:editor", &event).unwrap();
+    see(
+        &mut app,
+        r##"Tree doc(paragraph("# Heading"), paragraph, paragraph("- **bold**"))"##,
+    );
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.text_transforms, [true]);
+    assert_eq!(seen.text_parses, [true]);
+    assert_eq!(seen.slice_transforms, 1);
 }
 
 #[test]

@@ -378,6 +378,13 @@ pub trait PluginSpec: Send + Sync {
         slice
     }
 
+    /// Transforms a paste with its explicit plain-text intent. By default
+    /// the plugin's regular slice transform applies to both kinds of paste.
+    fn transform_pasted_with_plain(&self, state: &EditorState, slice: Slice, plain: bool) -> Slice {
+        let _ = plain;
+        self.transform_pasted(state, slice)
+    }
+
     /// Changes pasted plain text before it is parsed (`plain`: pasted as
     /// plain text explicitly).
     fn transform_pasted_text(&self, state: &EditorState, text: String, plain: bool) -> String {

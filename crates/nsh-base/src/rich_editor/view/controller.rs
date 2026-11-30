@@ -1372,7 +1372,7 @@ impl Rv {
         for tr in trs {
             self.dispatch(tr);
         }
-        self.paste(&p.text, if p.plain { "" } else { &p.html });
+        self.paste(&p.text, &p.html, p.plain);
     }
 
     /// A paste of `text` and, when the clipboard had it, the same content as
@@ -1382,7 +1382,8 @@ impl Rv {
     /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
     /// or a replace of the selection. Into code, the plain text is pasted
     /// as it is; HTML that parses to nothing falls back to the text.
-    fn paste(&self, text: &str, html: &str) {
+    fn paste(&self, text: &str, html: &str, plain: bool) {
+        let html = if plain { "" } else { html };
         if !self.editable() || (text.is_empty() && html.is_empty()) {
             return;
         }
@@ -1409,15 +1410,15 @@ impl Rv {
                 }
                 let mut text = text.to_owned();
                 for plugin in state.plugins() {
-                    text = plugin.transform_pasted_text(&state, text, false);
+                    text = plugin.transform_pasted_text(&state, text, plain);
                 }
                 state
-                    .some_prop(|p| p.clipboard_text_parser(&state, &text, &from, false))
+                    .some_prop(|p| p.clipboard_text_parser(&state, &text, &from, plain))
                     .unwrap_or_else(|| slice_from_text(state.schema(), &text, &from))
             }
         };
         for plugin in state.plugins() {
-            slice = plugin.transform_pasted(&state, slice);
+            slice = plugin.transform_pasted_with_plain(&state, slice, plain);
         }
         if self.some_hook(&state, |p, d| p.handle_paste(&state, &slice, d)) {
             return;

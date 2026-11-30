@@ -3,8 +3,8 @@
 //! text). A rule finds every match in each pasted text node (outside code
 //! blocks) and marks it (`mark_paste_rule`), replaces it with an inline
 //! node (`node_paste_rule`) or with text (`text_paste_rule`). The rules
-//! run on the pasted slice, before it is inserted (the plugin's
-//! `transform_pasted`).
+//! run on the pasted slice before it is inserted, unless the user
+//! requested a plain-text paste.
 
 use std::sync::Arc;
 
@@ -215,6 +215,13 @@ impl PluginSpec for PasteRules {
             return slice;
         }
         apply_paste_rules(&self.rules, slice)
+    }
+
+    fn transform_pasted_with_plain(&self, state: &EditorState, slice: Slice, plain: bool) -> Slice {
+        if plain {
+            return slice;
+        }
+        self.transform_pasted(state, slice)
     }
 }
 
