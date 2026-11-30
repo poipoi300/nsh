@@ -544,10 +544,10 @@ function regional(locale) {
 }
 
 /**
- * The key of a key event as `nsh_key` takes it (-1: none): the character
- * it types without modifiers, or, when Shift or Option change it or the
- * layout types no ASCII there, the US layout's character of the same key
- * (shortcuts work on any layout, as menus' do).
+ * The key of a key event as `nsh_key` takes it (-1: none): the layout's
+ * ASCII letter even with Shift or Option, or an ASCII character typed
+ * without those modifiers. Other characters use the US layout's
+ * character for the same physical key.
  */
 function keyCode(e) {
   // Some IME and webview key events carry no `key`; fall back to `code`.
@@ -556,7 +556,8 @@ function keyCode(e) {
   if (named) return named;
   const f = /^F([0-9]{1,2})$/.exec(k);
   if (f) return Number(f[1]) >= 1 && Number(f[1]) <= 24 ? 512 + Number(f[1]) : -1;
-  if (k.length === 1 && !e.shiftKey && !e.altKey && k >= " " && k <= "~") return k.toLowerCase().charCodeAt(0);
+  if (/^[a-z]$/i.test(k)) return k.toLowerCase().charCodeAt(0);
+  if (k.length === 1 && !e.shiftKey && !e.altKey && k >= " " && k <= "~") return k.charCodeAt(0);
   const c = e.code ?? "";
   if (/^Key[A-Z]$/.test(c)) return c.charCodeAt(3) + 32;
   if (/^(Digit|Numpad)[0-9]$/.test(c)) return c.charCodeAt(c.length - 1);
@@ -8707,6 +8708,8 @@ class Player {
    * focus' own bindings (`Keymap::find_at`).
    */
   shortcut(e, editing, control = false) {
+    // AltGr can report Ctrl+Alt while typing a symbol.
+    if (!APPLE && e.getModifierState?.("AltGraph") && !(typeof e.key === "string" && /^[a-z0-9]$/i.test(e.key))) return -1;
     const code = e.isComposing ? -1 : keyCode(e);
     if (code < 0) return -1;
     const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
