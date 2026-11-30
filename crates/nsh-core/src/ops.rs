@@ -771,6 +771,8 @@ pub struct TouchEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct PasteEvent {
+    /// The user requested a plain-text paste for this event.
+    pub plain: bool,
     /// The plain text, empty when it held none.
     pub text: String,
     /// The same content as HTML (`text/html`), empty when the clipboard
@@ -822,7 +824,12 @@ impl EventPayload {
     /// report a code when the source supplies one.
     pub fn key_command(binding: u32, code: &str) -> Self {
         let id = PayloadValue::Number(f64::from(binding));
-        if binding < crate::element::keys::FIRST_ID || code.is_empty() || binding == u32::MAX {
+        if binding < crate::element::keys::FIRST_ID
+            || binding == u32::MAX
+            || code.is_empty()
+            || code.len() > 32
+            || !code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
             return Self::Value(id);
         }
         Self::Map(vec![
@@ -872,6 +879,28 @@ impl EventPayload {
     }
 }
 
+#[cfg(test)]
+mod key_command_tests {
+    use super::EventPayload;
+
+    #[test]
+    fn invalid_view_shortcut_codes_preserve_the_binding() {
+        let binding = crate::element::keys::FIRST_ID;
+        let maximum = "A".repeat(32);
+        assert_eq!(
+            EventPayload::key_command(binding, &maximum).key_command_parts(),
+            Some((binding, maximum.as_str())),
+        );
+        for code in ["A".repeat(33).as_str(), "KeyЖ", "KeyV\n"] {
+            assert_eq!(
+                EventPayload::key_command(binding, code).key_command_parts(),
+                Some((binding, "")),
+                "{code:?}",
+            );
+        }
+    }
+}
+
 impl PasteEvent {
     /// The longest [`PasteEvent::html`] a platform hands on, in UTF-16 code
     /// units (as JavaScript's `length` counts them): longer HTML is dropped
@@ -908,6 +937,14 @@ impl PasteEvent {
         PasteEvent {
             text: text.into(),
             ..PasteEvent::default()
+        }
+    }
+
+    /// A paste explicitly requested as plain text.
+    pub fn plain_text(text: impl Into<String>) -> Self {
+        Self {
+            plain: true,
+            ..Self::new(text)
         }
     }
 
@@ -1639,6 +1676,8 @@ pub enum PasteBehavior {
     /// Inserts nothing: the app does what it wants with `onPaste`'s text,
     /// images and files.
     Report,
+    /// Like `Report`, with the plain-text paste shortcut enabled on GTK and the web.
+    ReportWithPlainTextShortcut,
 }
 
 /// A bar button UIKit draws itself, with the system's look, symbol or

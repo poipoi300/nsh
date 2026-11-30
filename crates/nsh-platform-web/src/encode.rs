@@ -892,6 +892,9 @@ fn input_json(c: &InputConfig) -> String {
     if c.paste_behavior != nsh_core::PasteBehavior::Insert {
         s.push_str(",\"pasteInserts\":false");
     }
+    if c.paste_behavior == nsh_core::PasteBehavior::ReportWithPlainTextShortcut {
+        s.push_str(",\"plainTextPasteShortcut\":true");
+    }
     if !c.scrollbar_visible {
         s.push_str(",\"noIndicator\":true");
     }

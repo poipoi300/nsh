@@ -339,12 +339,28 @@ impl Rv {
                         when: When::Always,
                         repeat: spec.repeat,
                         for_focus: true,
+                        physical_letter_fallback: true,
                         ..Default::default()
                     },
                     move |_, code| {
                         let mut event = spec.event.clone();
                         code.clone_into(&mut event.code);
-                        rv.key(&event);
+                        if event.mod_key
+                            && event.shift
+                            && !event.alt
+                            && event.key == "V"
+                            && !(event.ctrl && event.meta)
+                        {
+                            let rv = rv.clone();
+                            spawn(async move {
+                                let text = clipboard_string().await;
+                                if rv.focused.get() {
+                                    rv.paste_event(&PasteEvent::plain_text(text));
+                                }
+                            });
+                        } else {
+                            rv.key(&event);
+                        }
                     },
                 );
             }
@@ -1321,6 +1337,7 @@ impl Rv {
             log::debug!("RichEditor: pasted HTML over {PASTE_HTML_LIMIT} UTF-16 units dropped");
             // Files and URIs went to `onPasteFiles` above.
             let mut text_only = nsh_core::PasteEvent::new(p.text.clone());
+            text_only.plain = p.plain;
             text_only.dropped = p.dropped;
             text_only.dropped.html = true;
             bounded = text_only;
@@ -1355,7 +1372,7 @@ impl Rv {
         for tr in trs {
             self.dispatch(tr);
         }
-        self.paste(&p.text, &p.html);
+        self.paste(&p.text, if p.plain { "" } else { &p.html });
     }
 
     /// A paste of `text` and, when the clipboard had it, the same content as

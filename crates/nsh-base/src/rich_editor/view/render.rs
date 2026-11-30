@@ -1598,7 +1598,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         .scrollbar(false)
         .auto_correct(false)
         .auto_capitalize(AutoCapitalize::None)
-        .paste_behavior(PasteBehavior::Report)
+        .paste_behavior(PasteBehavior::ReportWithPlainTextShortcut)
         .value(move || value.get())
         .label(move || props.accessibility_label.get().unwrap_or_default())
         .on_change(move |text: &str| change.sink_changed(text))

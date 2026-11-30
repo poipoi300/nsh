@@ -388,6 +388,23 @@ impl Ctx {
         inserts
     }
 
+    /// Reads only the text flavor for this shortcut's paste.
+    fn paste_plain_text(&self, widget: &gtk::Widget) {
+        let board = widget.clipboard();
+        let target = widget.downgrade();
+        let cx = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(Some(text)) = board.read_text_future().await else {
+                return;
+            };
+            if target.upgrade().is_some_and(|w| w.root().is_some()) {
+                cx.send(EventKind::Paste, || {
+                    EventPayload::Paste(Box::new(nsh_core::PasteEvent::plain_text(text.as_str())))
+                });
+            }
+        });
+    }
+
     /// The caret or selection may have moved.
     fn selection_changed(&self) {
         let Some((_, view, input)) = self.get() else {
@@ -1492,6 +1509,55 @@ fn css_families(name: &str) -> Option<String> {
         })
         .collect();
     (!families.is_empty()).then(|| families.join(", "))
+}
+
+/// The rich input's plain paste, or its normal paste on a layout where
+/// GTK has no logical V. Logical Ctrl+V keeps the widget's usual path.
+pub(crate) fn paste_shortcut(
+    widget: &gtk::Widget,
+    keyval: gtk::gdk::Key,
+    keycode: u32,
+    state: gtk::gdk::ModifierType,
+) -> bool {
+    use nsh_core::keymap::Key;
+
+    let mods = crate::input::modifiers(state);
+    if !mods.ctrl || mods.alt || mods.cmd || crate::keymap::alt_graph(state) {
+        return false;
+    }
+    let Some(letter) = keyval.to_unicode() else {
+        return false;
+    };
+    let physical_v = !letter.is_ascii_graphic()
+        && crate::keymap::physical_letter(keyval, crate::keyboard::dom_code(keycode), state)
+            .is_some_and(|stroke| stroke.key == Key::Char('v'));
+    if !(physical_v || mods.shift && letter.eq_ignore_ascii_case(&'v')) {
+        return false;
+    }
+    let Some(view) = widget
+        .ancestor(NshView::static_type())
+        .and_downcast::<NshView>()
+    else {
+        return false;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return false;
+    };
+    let config = input.config.borrow();
+    if !config.editable
+        || config.paste_behavior != nsh_core::PasteBehavior::ReportWithPlainTextShortcut
+    {
+        return false;
+    }
+    let Some(cx) = input.cx.get() else {
+        return false;
+    };
+    if mods.shift {
+        cx.paste_plain_text(widget);
+    } else {
+        cx.pasting(widget);
+    }
+    true
 }
 
 /// The text input `view` holds now (`None`: it is no input).

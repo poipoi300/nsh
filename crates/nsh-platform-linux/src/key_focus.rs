@@ -373,21 +373,22 @@ pub(crate) fn press(
     let text_field = focus
         .as_ref()
         .is_some_and(|focus| focus.is::<gtk::TextView>() || focus.is::<gtk::Text>());
-    let Some(view) = focused_stop(surface, focus) else {
+    let Some(view) = focused_stop(surface, focus.clone()) else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
         if text_field
+            && let Some(focus) = focus.as_ref()
+            && crate::text_input::paste_shortcut(focus, keyval, keycode, modifiers)
+        {
+            return true;
+        }
+        if text_field
             && let (Some(window), Some(event)) = (&window, event)
             && crate::keymap::physical_focus_fallback(
-                surface,
-                window,
-                event,
-                keyval,
-                keycode,
-                crate::input::modifiers(modifiers),
+                surface, window, event, keyval, keycode, modifiers,
             )
         {
             return true;

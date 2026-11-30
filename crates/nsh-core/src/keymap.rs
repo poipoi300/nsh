@@ -731,6 +731,8 @@ pub struct KeyBinding {
     /// ([`Keymap::find_at`]). Other bindings of those keys give way to the
     /// focused control.
     pub for_focus: bool,
+    /// A GTK focus binding may match its physical letter on non-ASCII letters.
+    pub physical_letter_fallback: bool,
 }
 
 impl KeyBinding {
@@ -750,6 +752,7 @@ impl KeyBinding {
             pass_through: false,
             window: None,
             for_focus: false,
+            physical_letter_fallback: false,
         }
     }
 
@@ -771,6 +774,11 @@ impl KeyBinding {
     /// `for_focus` ([`Self::for_focus`]).
     pub fn focus_keys(mut self, for_focus: bool) -> KeyBinding {
         self.for_focus = for_focus;
+        self
+    }
+
+    pub(crate) fn physical_letter_fallback(mut self, enabled: bool) -> Self {
+        self.physical_letter_fallback = enabled;
         self
     }
 }

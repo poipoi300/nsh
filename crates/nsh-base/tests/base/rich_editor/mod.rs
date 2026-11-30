@@ -201,7 +201,7 @@ fn shortcut_code_reaches_rich_editor_plugins() {
     app.wait_for("text:Ready").unwrap();
     let binding = Arc::new(Mutex::new(None));
     let observed = binding.clone();
-    let shortcut = Keystroke::parse("ctrl+shift+v", Os::Linux).unwrap();
+    let shortcut = Keystroke::parse("ctrl+shift+c", Os::Linux).unwrap();
     app.observe(move |_, batch| {
         for item in &batch.items {
             if let MountItem::Keymap(table) = item {
@@ -218,15 +218,15 @@ fn shortcut_code_reaches_rich_editor_plugins() {
     app.engine().control().dispatch_event(
         ROOT_ID,
         EventKind::KeyCommand,
-        EventPayload::key_command(id, "KeyV"),
+        EventPayload::key_command(id, "KeyC"),
     );
     let event = seen
         .recv_timeout(Duration::from_secs(5))
         .expect("plugin saw the key");
-    assert_eq!(event.key, "V");
-    assert_eq!(event.code, "KeyV");
+    assert_eq!(event.key, "C");
+    assert_eq!(event.code, "KeyC");
     assert!(event.mod_key && event.shift);
-    app.press_key("ctrl+shift+v").unwrap();
+    app.press_key("ctrl+shift+c").unwrap();
     assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap().code, "");
 }
 

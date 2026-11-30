@@ -63,10 +63,15 @@ function exercise(Player) {
   check("AltGr with an ASCII digit", "1", "Digit1", altGraph, "1");
   // A view shortcut retains the real DOM code after the matcher resolves
   // the ASCII binding, both for a Cyrillic key and a remapped Latin key.
-  for (const [key, code, passThrough] of [
+  for (const [key, code, passThrough, valid = true] of [
     ["М", "KeyV", false],
     ["V", "Period", true],
     ["V", "", false],
+    ["V", "A".repeat(32), false],
+    ["V", "A".repeat(33), false, false],
+    ["V", "KeyV\ud800", false, false],
+    ["V", "KeyЖ", true, false],
+    ["V", "KeyV\n", false, false],
   ]) {
     const id = 2 ** 31;
     const commands = [];
@@ -81,10 +86,10 @@ function exercise(Player) {
       shiftKey: true, bubbles: true, cancelable: true });
     composer.dispatchEvent(event);
     results.push({
-      name: `view shortcut ${key} / ${code || "no code"}`,
+      name: `view shortcut ${key} / ${JSON.stringify(code)}`,
       actual: { commands, prevented: event.defaultPrevented },
       expected: {
-        commands: code ? [[1, "onKeyCommand", { id, code }]] : [id],
+        commands: code && valid ? [[1, "onKeyCommand", { id, code }]] : [id],
         prevented: !passThrough,
       },
     });

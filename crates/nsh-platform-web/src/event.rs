@@ -31,6 +31,7 @@ pub(crate) fn paste(value: &serde_json::Value, bytes: &[u8]) -> nsh_core::PasteE
             .to_owned()
     };
     let mut paste = PasteEvent::default();
+    paste.plain = value.get("plain").and_then(|v| v.as_bool()) == Some(true);
     // What the page left out already.
     let reported = value.get("dropped");
     let flag = |k: &str| reported.and_then(|d| d.get(k)).and_then(|v| v.as_bool()) == Some(true);

@@ -1616,6 +1616,9 @@ pub struct KeyOptions {
     /// give way to the control the focus is on (default)
     /// ([`crate::keymap::KeyBinding::for_focus`]).
     pub for_focus: bool,
+    /// On GTK, a focused shortcut can match its physical letter when the
+    /// layout produces a non-ASCII letter and GTK finds no logical match.
+    pub physical_letter_fallback: bool,
 }
 
 /// Whether shortcuts follow Apple's conventions here (`mod` is Command):
@@ -1693,6 +1696,7 @@ pub fn on_key_with_code(
             crate::keymap::KeyBinding::new(id, parsed, options.when, options.repeat)
                 .passing_through(options.pass_through)
                 .focus_keys(options.for_focus)
+                .physical_letter_fallback(options.physical_letter_fallback)
         },
         keystroke.into(),
         handler,

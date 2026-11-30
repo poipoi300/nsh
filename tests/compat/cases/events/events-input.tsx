@@ -54,13 +54,13 @@ function App() {
       <Input
         testID="paste"
         ref={(r) => (pasteField = r)}
-        pasteBehavior="report"
+        pasteBehavior="reportWithPlainTextShortcut"
         style={{ width: 300, height: 40 }}
         onChange={({ value }) => inserted.set(value)}
         onPaste={(e) => {
           // Called first: a throw would leave "Pasted" as it was.
           if (e.text.startsWith("insert:")) pasteField!.insertText(e.text.slice("insert:".length));
-          pasted.set(`${e.text} html ${e.html.length} files ${e.files.length} uris ${e.uris.length}`);
+          pasted.set(`${e.text} html ${e.html.length} files ${e.files.length} uris ${e.uris.length} plain ${e.plain}`);
         }}
       />
       <Text>Pasted: {pasted()}</Text>

@@ -87,7 +87,15 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
         for m in combos.iter().filter(|m| m.ctrl || m.cmd) {
             let s = c.to_string();
             // Pastes are the native input's (an event with the text).
-            if c == 'v' && !m.shift && !m.alt && (if apple { m.cmd && !m.ctrl } else { m.ctrl }) {
+            if c == 'v'
+                && !m.alt
+                && (if apple { m.cmd && !m.ctrl } else { m.ctrl })
+                && (!m.shift
+                    || matches!(
+                        os,
+                        nsh_core::platform::Os::Linux | nsh_core::platform::Os::Web
+                    ))
+            {
                 continue;
             }
             let key = if m.shift && c.is_ascii_alphabetic() {

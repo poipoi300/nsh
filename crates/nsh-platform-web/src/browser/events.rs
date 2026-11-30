@@ -186,6 +186,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             object([
                 ("text", Value::string(&paste.text)?),
                 ("html", Value::string(&paste.html)?),
+                ("plain", boolean(paste.plain)),
                 ("files", Value::array(files)?),
                 ("uris", strings(&paste.uris)?),
                 (

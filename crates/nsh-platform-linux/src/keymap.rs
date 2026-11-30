@@ -30,7 +30,7 @@ use std::{
 use gtk4::{self as gtk, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, NodeId, ROOT_ID,
-    keymap::{Key, KeyBinding, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyBinding, Keymap, Keystroke},
     platform::Os,
 };
 
@@ -253,17 +253,17 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
 }
 
 /// A focused text control's Rust binding when GTK cannot match its typed
-/// key. A layout that supplies a Latin letter always uses that letter.
+/// key. The binding must opt in to matching a non-ASCII letter by position.
 pub(crate) fn physical_focus_fallback(
     surface: &Surface,
     window: &gtk::Window,
     event: &gtk::gdk::Event,
     keyval: gtk::gdk::Key,
     keycode: u32,
-    modifiers: Modifiers,
+    state: gtk::gdk::ModifierType,
 ) -> bool {
     let code = surface.keymap.press_code.get();
-    let Some(stroke) = physical_letter(keyval, code, modifiers) else {
+    let Some(stroke) = physical_letter(keyval, code, state) else {
         return false;
     };
     let root = event
@@ -278,6 +278,7 @@ pub(crate) fn physical_focus_fallback(
         };
         let Some(claim) = triggers.iter().filter(eligible).find(|claim| {
             claim.binding.for_focus
+                && claim.binding.physical_letter_fallback
                 && claim.window == Some(root.id())
                 && claim.binding.keystroke == stroke
         }) else {
@@ -305,13 +306,19 @@ pub(crate) fn physical_focus_fallback(
     !binding.pass_through
 }
 
-fn physical_letter(keyval: gtk::gdk::Key, code: &str, modifiers: Modifiers) -> Option<Keystroke> {
+pub(crate) fn physical_letter(
+    keyval: gtk::gdk::Key,
+    code: &str,
+    state: gtk::gdk::ModifierType,
+) -> Option<Keystroke> {
+    let modifiers = crate::input::modifiers(state);
     if !modifiers.ctrl
         || modifiers.alt
         || modifiers.cmd
-        || keyval
+        || alt_graph(state)
+        || !keyval
             .to_unicode()
-            .is_some_and(|key| key.is_ascii_alphabetic())
+            .is_some_and(|key| !key.is_ascii() && key.is_alphabetic())
     {
         return None;
     }
@@ -322,6 +329,12 @@ fn physical_letter(keyval: gtk::gdk::Key, code: &str, modifiers: Modifiers) -> O
         key: Key::Char(letter.to_ascii_lowercase().into()),
         modifiers,
     })
+}
+
+/// XKB's level-three modifier. GDK keeps it in its private modifier bits.
+pub(crate) fn alt_graph(state: gtk::gdk::ModifierType) -> bool {
+    const MOD5_MASK: u32 = 1 << 7;
+    state.bits() & MOD5_MASK != 0
 }
 
 /// Listens to the releases of `window` (once per window), so that a held
@@ -609,16 +622,26 @@ mod tests {
     #[test]
     fn non_latin_letters_can_match_a_focused_control_shortcut() {
         let expected = stroke("ctrl+shift+v");
-        let lookup = |key, code| super::physical_letter(key, code, expected.modifiers);
+        use gtk::gdk::{Key as GdkKey, ModifierType as M};
+        let state = M::CONTROL_MASK | M::SHIFT_MASK;
+        let lookup = |key, code| super::physical_letter(key, code, state);
         assert_eq!(lookup(gtk::gdk::Key::Cyrillic_EM, "KeyV"), Some(expected));
-        assert_eq!(lookup(gtk::gdk::Key::K, "KeyV"), None);
-        assert_eq!(lookup(gtk::gdk::Key::Cyrillic_EM, ""), None);
+        assert_eq!(lookup(GdkKey::K, "KeyV"), None);
+        assert_eq!(lookup(GdkKey::semicolon, "KeyZ"), None);
+        assert_eq!(lookup(GdkKey::comma, "KeyM"), None);
+        assert_eq!(lookup(GdkKey::dead_acute, "KeyQ"), None);
+        assert_eq!(lookup(GdkKey::cent, "KeyC"), None);
         assert_eq!(
             super::physical_letter(
-                gtk::gdk::Key::Cyrillic_EM,
+                GdkKey::Cyrillic_EM,
                 "KeyV",
-                stroke("ctrl+alt+shift+v").modifiers,
+                state | M::from_bits_retain(1 << 7)
             ),
+            None,
+        );
+        assert_eq!(lookup(gtk::gdk::Key::Cyrillic_EM, ""), None);
+        assert_eq!(
+            super::physical_letter(gtk::gdk::Key::Cyrillic_EM, "KeyV", state | M::ALT_MASK,),
             None,
         );
     }

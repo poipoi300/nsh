@@ -184,6 +184,16 @@ fn pasted(
     (json, bytes)
 }
 
+#[test]
+fn a_plain_paste_is_distinct_from_a_text_only_paste() {
+    let (mut json, bytes) = pasted("text", "", json!([]), &[]);
+    assert!(!crate::event::paste(&json, &bytes).plain);
+    json["plain"] = json!(true);
+    let event = crate::event::paste(&json, &bytes);
+    assert!(event.plain);
+    assert_eq!(event.text, "text");
+}
+
 /// One `paste` event's flavors reach the core together, as the browser
 /// gave them (`event::paste`): plain text and HTML byte for byte, either
 /// empty when the clipboard held none, files cut from the bytes in order.
@@ -294,8 +304,9 @@ fn a_paste_part_of_a_bad_size_ends_the_paste() {
 /// flavor stays. `nsh.js` drops it first with the same limits.
 #[test]
 fn a_flavor_past_its_limit_is_dropped_and_the_other_kept() {
-    use crate::event::paste;
     use nsh_core::PasteEvent;
+
+    use crate::event::paste;
 
     let over = "x".repeat(PasteEvent::HTML_LIMIT + 1);
     let (json, bytes) = pasted("kept", &over, json!([]), &[]);
@@ -339,8 +350,9 @@ fn a_flavor_past_its_limit_is_dropped_and_the_other_kept() {
 /// reported too.
 #[test]
 fn a_paste_reports_what_was_left_out() {
-    use crate::event::paste;
     use nsh_core::PasteEvent;
+
+    use crate::event::paste;
 
     let (mut json, bytes) = pasted("", "", json!([]), &[]);
     json["dropped"] = json!({ "text": true, "html": false, "files": 2, "uris": 7 });

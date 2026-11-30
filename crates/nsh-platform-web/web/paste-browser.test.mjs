@@ -22,7 +22,7 @@ const chromium = [process.env.CHROME, "chromium", "chromium-browser", "google-ch
 
 const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function host(nsh) {
+function host(nsh, plainTextPasteShortcut = false) {
   const module = "data:text/javascript;base64," + Buffer.from(nsh + "\nexport { Player };").toString("base64");
   return `<!doctype html><meta charset="utf-8"><style>html,body{margin:0}#app{width:400px;height:200px;position:relative}</style>
 <div id="app"></div><script type="module">
@@ -52,7 +52,7 @@ p.op_c([, 2, "input"]);
 const el = p.view(2);
 el.style.cssText = "position:absolute;left:0;top:0;width:400px;height:200px";
 p.root.append(el);
-p.op_in([, 2, { multiline: true, editable: true, placeholder: "", pasteInserts: false, autoCorrect: false, autoCapitalize: "none" }, ""]);
+p.op_in([, 2, { multiline: true, editable: true, placeholder: "", pasteInserts: false, plainTextPasteShortcut: ${plainTextPasteShortcut}, autoCorrect: false, autoCapitalize: "none" }, ""]);
 p.op_e([, 2, ["onPaste"]]);
 window.__pastes = pastes;
 const warn = console.warn;
@@ -124,9 +124,9 @@ async function launch() {
         },
         // Ctrl+V as the browser's own paste: a trusted `paste` event with
         // the clipboard's data.
-        async paste() {
-          const key = { key: "v", code: "KeyV", windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: 2 };
-          await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key, commands: ["paste"] }, sessionId);
+        async paste({ key = "v", code = "KeyV", shift = false, command = "paste" } = {}) {
+          key = { key, code, windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86, modifiers: 2 | (shift ? 8 : 0) };
+          await send("Input.dispatchKeyEvent", { type: "rawKeyDown", ...key, commands: [command] }, sessionId);
           await send("Input.dispatchKeyEvent", { type: "keyUp", ...key }, sessionId);
         },
       };
@@ -347,6 +347,66 @@ test("what a paste holds past its limits is left out before it crosses, and repo
     assert.deepEqual([(await at(12)).files, (await at(12)).dropped.files], [[], 1]);
     await lying([["str.png", 1, "1"]]);
     assert.deepEqual([(await at(13)).files, (await at(13)).dropped.files], [[], 1]);
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+test("a trusted paste as plain text marks only its own paste", { skip: !chromium }, async () => {
+  const nsh = await readFile(new URL("./nsh.js", import.meta.url), "utf8");
+  const server = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(host(nsh, true));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = await launch();
+  try {
+    await browser.send("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+    const page = await browser.open(`${origin}/`);
+    await page.until("window.__ready === true");
+    await page.click(100, 100);
+    await page.until("document.activeElement?.classList.contains('nsh-field')");
+    await page.evaluate(`(async () => {
+      const text = "t".repeat(40 * 1024);
+      await navigator.clipboard.write([new ClipboardItem({
+        "text/plain": new Blob([text], {type: "text/plain"}),
+        "text/html": new Blob(["<b>" + text + "</b>"], {type: "text/html"}),
+      })]);
+      window.__nativePastes = [];
+      document.addEventListener("paste", e => window.__nativePastes.push([e.isTrusted, e.defaultPrevented]));
+    })()`);
+    const paste = async (index, shortcut) => {
+      await page.paste(shortcut);
+      await page.until(`window.__pastes.length === ${index + 1}`);
+      const result = await page.evaluate(`(() => {
+        const {plain, text, html} = window.__pastes[${index}].json;
+        return [plain ?? false, text.length, html.length > 0,
+          window.__nativePastes[${index}], document.activeElement.value.length];
+      })()`);
+      return result;
+    };
+
+    const ordinary = [false, 40 * 1024, true, [true, true], 0];
+    const plain = [true, 40 * 1024, false, [true, false], 0];
+    assert.deepEqual(await paste(0), ordinary);
+    assert.deepEqual(await paste(1, { key: "V", shift: true, command: "pasteAndMatchStyle" }), plain);
+    assert.deepEqual(await paste(2, { key: "М", shift: true, command: "pasteAndMatchStyle" }), plain);
+    assert.deepEqual(await paste(3, { key: "V", code: "Period", shift: true, command: "pasteAndMatchStyle" }), plain);
+    // Bépo has "/" on Shift+KeyV. Give the key a paste command in CDP
+    // to check that it cannot label a paste as plain.
+    assert.deepEqual(await paste(4, { key: "/", shift: true }), ordinary);
+
+    await page.evaluate('window.addEventListener("keydown", e => e.preventDefault(), { once: true });');
+    await page.paste({ key: "V", shift: true, command: "pasteAndMatchStyle" });
+    assert.equal(await page.evaluate("window.__pastes.length"), 5);
+    assert.deepEqual(await paste(5), ordinary);
+
+    await page.paste({ key: "V", shift: true, command: "moveLeft" });
+    assert.equal(await page.evaluate("window.__pastes.length"), 6);
+    assert.deepEqual(await paste(6), ordinary);
   } finally {
     await browser.close();
     server.close();

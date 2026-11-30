@@ -661,6 +661,8 @@ export interface CaretEvent {
 
 /** What the user pasted into an input: the payload of `onPaste`. The platform read the clipboard as the user pasted; the app never reads it for this. */
 export interface PasteEvent {
+  /** The user requested a plain-text paste. */
+  plain: boolean;
   /** The plain text, `""` when there was none. */
   text: string;
   /** The same content as HTML (`text/html`), with its formatting: what a browser, an office suite or a rich text editor copied; `""` when there was none. */

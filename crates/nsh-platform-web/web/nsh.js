@@ -564,6 +564,14 @@ function keyCode(e) {
   return CODE_CHARS[c]?.charCodeAt(0) ?? -1;
 }
 
+/** The logical V, or its physical key where the layout has a non-Latin letter. */
+function plainTextPasteKey(e) {
+  if (!e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.getModifierState("AltGraph")) return false;
+  if (APPLE ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return false;
+  if (/^[!-~]$/.test(e.key)) return e.key.toLowerCase() === "v";
+  return e.code === "KeyV" && /^\p{L}$/u.test(e.key);
+}
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -5678,12 +5686,20 @@ class Player {
       field._pending = null;
       if (pending) this.op_iv([, el._id, ...pending]);
     });
+    // Keep the initiating key only for the browser's default action in
+    // this turn. A later paste, or a different key's paste, is independent.
+    let pasteKey;
     field.addEventListener("keydown", (e) => {
+      pasteKey = undefined;
       // A key a shortcut takes (`keyDown`, after this) is the shortcut's
       // alone, as on the native platforms, where the field never sees it: a
       // RichEditor would delete twice on Backspace, and a Return an
       // autocomplete list binds would submit the field as well.
       const taken = consumedShortcut(this.shortcut(e, true));
+      if (!taken && e.isTrusted && el._config?.plainTextPasteShortcut && plainTextPasteKey(e)) {
+        pasteKey = e;
+        setTimeout(() => { if (pasteKey === e) pasteKey = undefined; }, 0);
+      }
       if (el._events.has("onKeyPress") && !taken) {
         const key = e.key === "Backspace" || e.key === "Enter" || e.key === "Escape" || e.key?.length === 1 ? e.key : null;
         if (key) this.event(el._id, "onKeyPress", { key });
@@ -5704,15 +5720,28 @@ class Player {
       this.event(el._id, "onFocus");
     });
     field.addEventListener("blur", () => {
+      pasteKey = undefined;
       this.setState(el, FOCUSED, false);
       this.event(el._id, "onBlur");
     });
     field.addEventListener("select", () => this.selectionChanged(el, field));
-    field.addEventListener("keyup", () => this.selectionChanged(el, field));
+    field.addEventListener("keyup", () => {
+      pasteKey = undefined;
+      this.selectionChanged(el, field);
+    });
     field.addEventListener("pointerup", () => this.selectionChanged(el, field));
     // Scrolling the text moves the caret.
     field.addEventListener("scroll", () => this.caretMoved(el, field));
-    field.addEventListener("paste", (e) => this.pasted(el, e));
+    field.addEventListener("paste", (e) => {
+      const plain = e.isTrusted && pasteKey?.eventPhase === Event.NONE && !pasteKey.defaultPrevented;
+      pasteKey = undefined;
+      this.pasted(el, e, plain);
+    });
+    // Let the trusted plain paste carry clipboardData. Only the editing
+    // action that would also insert it into the report-only sink is stopped.
+    field.addEventListener("beforeinput", (e) => {
+      if (el._config?.plainTextPasteShortcut && e.inputType === "insertFromPaste") e.preventDefault();
+    });
   }
 
   /** Reports how far `el`'s textarea scrolled, and its text's height and
@@ -5756,18 +5785,18 @@ class Player {
    * clipboard only to this event, the user's paste. Its text and HTML cross
    * as UTF-8 bytes before the files' (never inside the JSON, whose escapes
    * could outgrow a string), each dropped past its limit. */
-  pasted(el, e) {
-    if (el._config?.pasteInserts === false) e.preventDefault();
+  pasted(el, e, plain) {
+    if (!plain && el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
     const data = e.clipboardData;
     let text = data?.getData("text/plain") ?? "";
-    let html = data?.getData("text/html") ?? "";
+    let html = plain ? "" : data?.getData("text/html") ?? "";
     const dropped = { text: text.length > PASTE_TEXT_LIMIT, html: html.length > PASTE_HTML_LIMIT, files: 0, uris: 0 };
     if (dropped.text) text = "";
     if (dropped.html) html = "";
     const files = [];
     let fileBytes = 0;
-    for (const f of data?.files ?? []) {
+    for (const f of (plain ? [] : data?.files ?? [])) {
       // A size that is no count of bytes (negative, NaN, not a number) is
       // past the limit too.
       const size = f.size;
@@ -5779,7 +5808,7 @@ class Player {
     }
     // A file manager's files are local paths the page cannot read: their
     // `file:` URLs, when the browser lists them.
-    const [uris, urisDropped] = pastedUris(data?.getData("text/uri-list") ?? "");
+    const [uris, urisDropped] = plain ? [[], 0] : pastedUris(data?.getData("text/uri-list") ?? "");
     dropped.uris = urisDropped;
     Promise.all(files.map((f) => f.arrayBuffer())).then((read) => {
       // What was read, checked again: a file's bytes may outgrow its
@@ -5802,6 +5831,7 @@ class Player {
         at += b.byteLength;
       }
       const json = JSON.stringify({
+        ...(plain ? { plain: true } : {}),
         textBytes: parts[0].byteLength,
         htmlBytes: parts[1].byteLength,
         files: files.map((f, i) => ({ name: wellFormed(f.name || "image.png"), type: wellFormed(f.type), size: buffers[i].byteLength })),
@@ -8719,8 +8749,9 @@ class Player {
   /** A Rust view's binding can see the physical code. JS bindings still
    * receive their original numeric onKeyCommand payload. */
   keyCommand(id, e) {
-    const code = typeof e.code === "string" ? e.code : "";
-    if (id >= 0x80000000 && id < 0xFFFFFFFF && code) {
+    const code = e.code;
+    const valid = typeof code === "string" && code.length > 0 && code.length <= 32 && !/[^A-Za-z0-9]/.test(code);
+    if (id >= 0x80000000 && id < 0xFFFFFFFF && valid) {
       this.event(ROOT_ID, "onKeyCommand", { id, code });
     } else {
       this.call((w) => w.nsh_key_command(id));

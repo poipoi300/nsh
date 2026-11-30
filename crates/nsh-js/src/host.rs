@@ -1358,6 +1358,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
         EventPayload::Paste(paste) => {
             obj.set("text", paste.text.as_str())?;
             obj.set("html", paste.html.as_str())?;
+            obj.set("plain", paste.plain)?;
             let files = rquickjs::Array::new(cx.clone())?;
             for (index, file) in paste.files.iter().enumerate() {
                 let blob = crate::web::blob::Blob::new(file.data.clone(), file.mime.clone());
