@@ -561,7 +561,12 @@ function keyCode(e) {
   const c = e.code ?? "";
   if (/^Key[A-Z]$/.test(c)) {
     const unmapped = k === "" || k === "Unidentified";
-    return unmapped || (!e.getModifierState?.("AltGraph") && nonLatinLetter(k))
+    // Option (macOS) or Alt without AltGr turns the letter into a symbol or
+    // dead key: the shortcut still means the physical letter. AltGr typing
+    // and accented Latin letters keep their own meaning.
+    const altGraph = !APPLE && e.getModifierState?.("AltGraph");
+    const optionChar = e.altKey && !altGraph;
+    return unmapped || (!altGraph && (optionChar || nonLatinLetter(k)))
       ? c.charCodeAt(3) + 32 : -1;
   }
   if (/^(Digit|Numpad)[0-9]$/.test(c)) return c.charCodeAt(c.length - 1);

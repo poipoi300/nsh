@@ -56,6 +56,10 @@ function exercise(Player) {
   check("Ctrl+Alt with a non-ASCII symbol", "∫", "KeyB", { altKey: true }, "b");
   check("Ctrl+Alt with a dead key", "Dead", "KeyN", { altKey: true }, "n");
   check("Ctrl+Alt+Q without AltGraph", "@", "KeyQ", { altKey: true }, "q");
+  // A non-Latin letter means its physical key; an accented Latin letter
+  // (Bépo à on KeyZ) keeps its own meaning and fires no Ctrl+Z.
+  check("Greek Ctrl+ζ", "ζ", "KeyZ", {}, "z");
+  check("Bépo Ctrl+à", "à", "KeyZ", {}, "z", true);
   const apple = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const altGraph = { altKey: true, modifierAltGraph: true };
   check("AltGr+Q producing @", "@", "KeyQ", altGraph, "q", !apple);
