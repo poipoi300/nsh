@@ -99,6 +99,11 @@ impl fmt::Debug for Node {
 /// `child_before`).
 pub type ChildInfo = (Option<Node>, usize, usize);
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEXT_BYTES_CONSTRUCTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Node {
     pub(crate) fn new(ty: NodeType, attrs: Attrs, content: Fragment, marks: Vec<Mark>) -> Node {
         Node(Arc::new(NodeInner {
@@ -111,6 +116,8 @@ impl Node {
     }
 
     pub(crate) fn new_text(ty: NodeType, text: Arc<str>, marks: Vec<Mark>) -> Node {
+        #[cfg(test)]
+        TEXT_BYTES_CONSTRUCTED.with(|bytes| bytes.set(bytes.get() + text.len()));
         let len = utf16_len(&text);
         Node(Arc::new(NodeInner {
             ty,

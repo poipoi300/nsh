@@ -45,21 +45,32 @@ impl fmt::Debug for Fragment {
 impl From<Vec<Node>> for Fragment {
     fn from(nodes: Vec<Node>) -> Self {
         let mut joined: Vec<Node> = Vec::with_capacity(nodes.len());
+        let mut run: Option<String> = None;
         for node in nodes {
             if node.is_text() && node.node_size() == 0 {
                 continue;
             }
-            if let Some(last) = joined.last_mut()
-                && node.is_text()
+            if let Some(last) = joined.last()
+                && let Some(text) = node.text()
                 && last.same_markup(&node)
             {
-                let text = format!("{}{}", last.text().unwrap_or(""), node.text().unwrap_or(""));
-                *last = last.with_text(text);
+                run.get_or_insert_with(|| last.text().unwrap_or_default().to_owned())
+                    .push_str(text);
                 continue;
             }
+            finish_text_run(&mut joined, run.take());
             joined.push(node);
         }
+        finish_text_run(&mut joined, run);
         Self::from_joined(joined)
+    }
+}
+
+fn finish_text_run(joined: &mut [Node], run: Option<String>) {
+    if let Some(run) = run
+        && let Some(last) = joined.last_mut()
+    {
+        *last = last.with_text(run);
     }
 }
 
@@ -429,6 +440,76 @@ impl Fragment {
 mod tests {
     use super::*;
     use crate::rich_editor::model::test_schema::*;
+
+    fn join_pairwise(nodes: Vec<Node>) -> Fragment {
+        let mut joined: Vec<Node> = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            if node.is_text() && node.node_size() == 0 {
+                continue;
+            }
+            if let Some(last) = joined.last_mut()
+                && node.is_text()
+                && last.same_markup(&node)
+            {
+                let text = format!("{}{}", last.text().unwrap_or(""), node.text().unwrap_or(""));
+                *last = last.with_text(text);
+                continue;
+            }
+            joined.push(node);
+        }
+        Fragment::from_joined(joined)
+    }
+
+    #[test]
+    fn joining_matches_pairwise_for_every_short_sequence() {
+        let s = schema();
+        let other_schema = schema();
+        let nodes = [
+            t(&s, ""),
+            tm(&s, "", &["em"]),
+            t(&s, "a"),
+            t(&s, "😀"),
+            tm(&s, "é", &["em"]),
+            tm(&s, "漢", &["em"]),
+            t(&other_schema, "b"),
+            p(&s, vec![t(&s, "child")]),
+        ];
+        for len in 0..=5 {
+            for case in 0..nodes.len().pow(len) {
+                let mut digits = case;
+                let input: Vec<_> = (0..len)
+                    .map(|_| {
+                        let node = nodes[digits % nodes.len()].clone();
+                        digits /= nodes.len();
+                        node
+                    })
+                    .collect();
+                let expected = join_pairwise(input.clone());
+                let actual = Fragment::from(input);
+                assert_eq!(actual, expected, "length={len} case={case}");
+                assert_eq!(actual.size(), expected.size(), "length={len} case={case}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_text_runs_construct_only_the_final_text() {
+        use super::super::node::TEXT_BYTES_CONSTRUCTED;
+
+        let text = t(&schema(), "a");
+        for count in [4_096, 200_000] {
+            let nodes = vec![text.clone(); count];
+            TEXT_BYTES_CONSTRUCTED.with(|bytes| bytes.set(0));
+            let joined = Fragment::from(nodes);
+            let bytes = TEXT_BYTES_CONSTRUCTED.with(std::cell::Cell::get);
+            assert_eq!(joined.child_count(), 1);
+            assert_eq!(joined.size(), count);
+            assert_eq!(
+                bytes, count,
+                "each input byte should reach one text construction"
+            );
+        }
+    }
 
     #[test]
     fn joins_texts_and_drops_empty() {
