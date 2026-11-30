@@ -333,8 +333,7 @@ impl Rv {
             }
             for spec in keys::key_table() {
                 let rv = rv.clone();
-                let event = spec.event.clone();
-                on_key_with(
+                on_key_with_code(
                     &spec.keystroke,
                     KeyOptions {
                         when: When::Always,
@@ -342,7 +341,11 @@ impl Rv {
                         for_focus: true,
                         ..Default::default()
                     },
-                    move |_| rv.key(&event),
+                    move |_, code| {
+                        let mut event = spec.event.clone();
+                        code.clone_into(&mut event.code);
+                        rv.key(&event);
+                    },
                 );
             }
         });

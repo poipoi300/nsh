@@ -1660,6 +1660,22 @@ pub fn on_key(keystroke: &str, handler: impl Fn(&str) + 'static) {
 /// As [`on_key`].
 #[track_caller]
 pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    on_key_with_code(keystroke, options, move |key, _| handler(key));
+}
+
+/// [`on_key_with`] with the physical key's DOM `KeyboardEvent.code` as
+/// the handler's second argument. The code is empty if the platform has
+/// no physical key identity, as with a synthetic shortcut.
+///
+/// # Panics
+///
+/// As [`on_key`].
+#[track_caller]
+pub fn on_key_with_code(
+    keystroke: &str,
+    options: KeyOptions,
+    handler: impl Fn(&str, &str) + 'static,
+) {
     let os = os();
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
         .unwrap_or_else(|e| panic!("on_key: {e}"));
@@ -1667,7 +1683,8 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
         panic!("on_key: {keystroke:?} cannot be bound: {why}");
     }
     let owner = Owner::current();
-    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let handler: super::keys::KeyHandler =
+        Rc::new(move |key, code| owner.run(|| handler(key, code)));
     // It belongs to the window whose tree binds it (`current_window`).
     let window = super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root());
     let keys = executor().keys.clone();

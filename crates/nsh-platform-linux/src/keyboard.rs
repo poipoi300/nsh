@@ -331,7 +331,7 @@ pub(crate) fn key_event(
 /// Wayland), never what the layout types on it. The names are the UI
 /// Events code values, as Chromium maps native keycodes. `""` for a key
 /// this backend has no code for; no code is ever derived from the keyval.
-fn dom_code(keycode: u32) -> &'static str {
+pub(crate) fn dom_code(keycode: u32) -> &'static str {
     match keycode {
         0x0009 => "Escape",
         0x000A => "Digit1",

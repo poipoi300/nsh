@@ -628,7 +628,7 @@ fn layout() -> HKL {
 /// `""` when the message carries no scan code (input the system injected
 /// as text, `VK_PACKET`) or names a key this backend has no code for.
 /// Never derived from the layout's character or the virtual key.
-fn dom_code(event: &KeyEvent) -> &'static str {
+pub(crate) fn dom_code(event: &KeyEvent) -> &'static str {
     if event.scan == 0 {
         return "";
     }

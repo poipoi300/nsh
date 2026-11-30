@@ -61,6 +61,34 @@ function exercise(Player) {
   check("AltGr+Q producing @", "@", "KeyQ", altGraph, "q", !apple);
   check("AltGr with an ASCII letter", "q", "KeyQ", altGraph, "q");
   check("AltGr with an ASCII digit", "1", "Digit1", altGraph, "1");
+  // A view shortcut retains the real DOM code after the matcher resolves
+  // the ASCII binding, both for a Cyrillic key and a remapped Latin key.
+  for (const [key, code, passThrough] of [
+    ["М", "KeyV", false],
+    ["V", "Period", true],
+    ["V", "", false],
+  ]) {
+    const id = 2 ** 31;
+    const commands = [];
+    player.wasm = {
+      nsh_key(key) {
+        return key === "v".charCodeAt(0) ? (passThrough ? -3 - id : id) : -1;
+      },
+      nsh_key_command(id) { commands.push(id); },
+    };
+    player.event = (target, name, payload) => commands.push([target, name, payload]);
+    const event = new KeyboardEvent("keydown", { key, code, ctrlKey: true,
+      shiftKey: true, bubbles: true, cancelable: true });
+    composer.dispatchEvent(event);
+    results.push({
+      name: `view shortcut ${key} / ${code || "no code"}`,
+      actual: { commands, prevented: event.defaultPrevented },
+      expected: {
+        commands: code ? [[1, "onKeyCommand", { id, code }]] : [id],
+        prevented: !passThrough,
+      },
+    });
+  }
   return results;
 }
 

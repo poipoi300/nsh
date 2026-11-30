@@ -163,6 +163,73 @@ fn start_with(doc: Value, os: Os, apple_keyboard: bool, idiom: Idiom) -> Headles
     app
 }
 
+#[test]
+fn shortcut_code_reaches_rich_editor_plugins() {
+    use std::sync::{Mutex, mpsc};
+
+    use nsh_base::rich_editor::state::{KeyEvent, PluginSpec, Transaction};
+    use nsh_core::{MountItem, ROOT_ID, keymap::Keystroke};
+
+    struct ObserveKey(mpsc::Sender<KeyEvent>);
+
+    impl PluginSpec for ObserveKey {
+        fn handle_key_down(
+            &self,
+            _: &EditorState,
+            event: &KeyEvent,
+            _: &mut dyn FnMut(Transaction),
+        ) -> bool {
+            self.0.send(event.clone()).unwrap();
+            true
+        }
+    }
+
+    let (observed, seen) = mpsc::channel();
+    let mut config = EngineConfig::new(Root::new::<Harness>(move || {
+        let schema = schema();
+        let state = EditorState::create(
+            EditorStateConfig::new(schema).plugins(vec![Arc::new(ObserveKey(observed.clone()))]),
+        )
+        .unwrap();
+        HarnessProps {
+            session: Some(EditorSession::new(state, NodeViews::new())),
+        }
+    }));
+    config.environment.os = Os::Linux;
+    config.viewport = Size::new(px(800.0), px(900.0));
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let binding = Arc::new(Mutex::new(None));
+    let observed = binding.clone();
+    let shortcut = Keystroke::parse("ctrl+shift+v", Os::Linux).unwrap();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::Keymap(table) = item {
+                *observed.lock().unwrap() = table
+                    .bindings()
+                    .iter()
+                    .find(|b| b.keystroke == shortcut)
+                    .map(|b| b.id);
+            }
+        }
+    });
+    app.type_text("id:editor", "").unwrap();
+    let id = binding.lock().unwrap().expect("editor shortcut");
+    app.engine().control().dispatch_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        EventPayload::key_command(id, "KeyV"),
+    );
+    let event = seen
+        .recv_timeout(Duration::from_secs(5))
+        .expect("plugin saw the key");
+    assert_eq!(event.key, "V");
+    assert_eq!(event.code, "KeyV");
+    assert!(event.mod_key && event.shift);
+    app.press_key("ctrl+shift+v").unwrap();
+    assert_eq!(seen.recv_timeout(Duration::from_secs(5)).unwrap().code, "");
+}
+
 fn paragraphs(texts: &[&str]) -> Value {
     let content: Vec<Value> = texts
         .iter()

@@ -19,7 +19,7 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
-    EventKind, EventPayload, PayloadValue, ROOT_ID,
+    EventKind, EventPayload, ROOT_ID,
     keymap::{Key, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
@@ -106,7 +106,7 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(id as f64)),
+            EventPayload::key_command(id, crate::keyboard::dom_code(event.keyCode())),
         );
     }
     found.consumed()

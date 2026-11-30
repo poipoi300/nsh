@@ -29,8 +29,8 @@ use std::{
 
 use gtk4::{self as gtk, glib, prelude::*};
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
-    keymap::{Key, KeyBinding, Keymap, Keystroke},
+    EventKind, EventPayload, NodeId, ROOT_ID,
+    keymap::{Key, KeyBinding, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
 
@@ -56,6 +56,9 @@ pub(crate) struct KeymapState {
     /// flight ([`raw`]): no shortcut reports or consumes it again, whichever
     /// binding the controller reaches.
     raw_fired: Cell<bool>,
+    /// The hardware code from the window's capture controller for the
+    /// press the global shortcut controller is about to handle.
+    press_code: Cell<&'static str>,
 }
 
 /// A binding's trigger and when a press of it is the binding's, for
@@ -164,7 +167,7 @@ pub(crate) fn attach(surface: &Rc<Surface>, root: &NshView) {
                     surface.event(
                         ROOT_ID,
                         EventKind::KeyCommand,
-                        EventPayload::Value(PayloadValue::Number(id as f64)),
+                        EventPayload::key_command(id, surface.keymap.press_code.get()),
                     );
                 }
                 if pass_through {
@@ -198,6 +201,7 @@ pub(crate) fn clear(surface: &Surface) {
     }
     surface.keymap.held.set(None);
     surface.keymap.raw_fired.set(false);
+    surface.keymap.press_code.set("");
     surface.keymap.triggers.borrow_mut().clear();
     surface.keymap.keymap.borrow_mut().take();
 }
@@ -222,7 +226,7 @@ pub(crate) fn press(surface: &Surface, stroke: Keystroke) -> bool {
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(binding.id as f64)),
+            EventPayload::key_command(binding.id, ""),
         );
     }
     fired.is_some_and(|b| !b.pass_through)
@@ -245,6 +249,78 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
             && claim.trigger.trigger(event, false) != gtk::gdk::KeyMatch::None
             && claim.window.is_none_or(|w| w == root.id())
             && fires(surface, root.upcast_ref(), claim.in_text, claim.yields)
+    })
+}
+
+/// A focused text control's Rust binding when GTK cannot match its typed
+/// key. A layout that supplies a Latin letter always uses that letter.
+pub(crate) fn physical_focus_fallback(
+    surface: &Surface,
+    window: &gtk::Window,
+    event: &gtk::gdk::Event,
+    keyval: gtk::gdk::Key,
+    keycode: u32,
+    modifiers: Modifiers,
+) -> bool {
+    let code = surface.keymap.press_code.get();
+    let Some(stroke) = physical_letter(keyval, code, modifiers) else {
+        return false;
+    };
+    let root = event
+        .surface()
+        .and_then(|s| crate::window::root_at(surface, &s))
+        .unwrap_or_else(|| surface.root.clone());
+    let binding = {
+        let triggers = surface.keymap.triggers.borrow();
+        let eligible = |claim: &&Claim| {
+            claim.window.is_none_or(|w| w == root.id())
+                && fires(surface, root.upcast_ref(), claim.in_text, claim.yields)
+        };
+        let Some(claim) = triggers.iter().filter(eligible).find(|claim| {
+            claim.binding.for_focus
+                && claim.window == Some(root.id())
+                && claim.binding.keystroke == stroke
+        }) else {
+            return false;
+        };
+        // Give GTK the same priority it has on a Latin layout, including
+        // eligible bindings that let a matching key pass through.
+        if triggers
+            .iter()
+            .filter(eligible)
+            .any(|claim| claim.trigger.trigger(event, false) != gtk::gdk::KeyMatch::None)
+        {
+            return false;
+        }
+        claim.binding
+    };
+    let repeat = crate::keyboard::held(surface, window, keycode);
+    if !repeat || binding.repeat {
+        surface.event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::key_command(binding.id, code),
+        );
+    }
+    !binding.pass_through
+}
+
+fn physical_letter(keyval: gtk::gdk::Key, code: &str, modifiers: Modifiers) -> Option<Keystroke> {
+    if !modifiers.ctrl
+        || modifiers.alt
+        || modifiers.cmd
+        || keyval
+            .to_unicode()
+            .is_some_and(|key| key.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let [letter] = code.strip_prefix("Key")?.as_bytes() else {
+        return None;
+    };
+    Some(Keystroke {
+        key: Key::Char(letter.to_ascii_lowercase().into()),
+        modifiers,
     })
 }
 
@@ -280,10 +356,11 @@ pub(crate) enum RawFire {
     Passed,
 }
 
-/// Forgets the press a previous raw dispatch ran the bindings for, so the
-/// shortcut controller acts on the next press again.
-pub(crate) fn forget(surface: &Surface) {
+/// Records the physical key before the window's global shortcut controller
+/// can fire, and clears the raw-dispatch decision for the preceding press.
+pub(crate) fn begin_press(surface: &Surface, event: Option<&gtk::gdk::Event>) {
     surface.keymap.raw_fired.set(false);
+    surface.keymap.press_code.set(physical_code(event));
 }
 
 /// Runs the app's bindings for a key a raw view hears, before the view is
@@ -324,9 +401,15 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
     surface.event(
         ROOT_ID,
         EventKind::KeyCommand,
-        EventPayload::Value(PayloadValue::Number(f64::from(binding.id))),
+        EventPayload::key_command(binding.id, physical_code(Some(event))),
     );
     fired
+}
+
+fn physical_code(event: Option<&gtk::gdk::Event>) -> &'static str {
+    event
+        .and_then(|event| event.downcast_ref::<gtk::gdk::KeyEvent>())
+        .map_or("", |event| crate::keyboard::dom_code(event.keycode()))
 }
 
 /// The binding of `claims` (newest first) whose window is `window`, whose
@@ -521,6 +604,23 @@ mod tests {
     /// A Linux keystroke of the bindings.
     fn stroke(stroke: &str) -> Keystroke {
         Keystroke::parse(stroke, Os::Linux).expect("a stroke")
+    }
+
+    #[test]
+    fn non_latin_letters_can_match_a_focused_control_shortcut() {
+        let expected = stroke("ctrl+shift+v");
+        let lookup = |key, code| super::physical_letter(key, code, expected.modifiers);
+        assert_eq!(lookup(gtk::gdk::Key::Cyrillic_EM, "KeyV"), Some(expected));
+        assert_eq!(lookup(gtk::gdk::Key::K, "KeyV"), None);
+        assert_eq!(lookup(gtk::gdk::Key::Cyrillic_EM, ""), None);
+        assert_eq!(
+            super::physical_letter(
+                gtk::gdk::Key::Cyrillic_EM,
+                "KeyV",
+                stroke("ctrl+alt+shift+v").modifiers,
+            ),
+            None,
+        );
     }
 
     /// The trigger GTK parses for `trigger` (`<Control>w`).

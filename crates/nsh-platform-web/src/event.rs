@@ -275,6 +275,11 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         // (`nsh.js`'s `audioEvent`; durations and positions in seconds).
         EventKind::Audio => audio_payload(&value),
         EventKind::Host => EventPayload::Json(value),
+        EventKind::KeyCommand => {
+            let id = u32::try_from(value.get("id")?.as_u64()?).ok()?;
+            let code = value.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            EventPayload::key_command(id, code)
+        }
         _ => match &value {
             // Every field goes through: a key the page sends is one the
             // event declares (`onOpenUrl`'s `opened`, `onRequestClose`'s

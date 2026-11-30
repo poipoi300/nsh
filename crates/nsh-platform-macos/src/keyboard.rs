@@ -414,7 +414,7 @@ fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
 /// keycodes (the same mapping Chromium uses). Code 0 is the ANSI `A`.
 /// `""` for a key this backend has no code for, never a code derived from
 /// the character it types.
-fn dom_code(code: u16) -> &'static str {
+pub(crate) fn dom_code(code: u16) -> &'static str {
     match code {
         0x0000 => "KeyA",
         0x0001 => "KeyS",

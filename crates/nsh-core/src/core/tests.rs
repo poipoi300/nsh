@@ -24127,6 +24127,45 @@ mod views {
         assert_eq!(tables(&c.commit().unwrap()), [vec![1]]);
     }
 
+    #[component]
+    fn ShortcutCode() -> impl IntoElement {
+        let reported = signal(String::new());
+        on_key_with_code("mod+shift+v", KeyOptions::default(), move |key, code| {
+            reported.set(format!("{key}: {code}"));
+        });
+        text(move || reported.get())
+    }
+
+    #[test]
+    fn a_views_shortcut_can_read_the_physical_code_when_the_platform_has_it() {
+        let mut c = core();
+        c.mount_root(&Root::new::<ShortcutCode>(|| ()));
+        let batch = c.commit().unwrap();
+        let id = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Keymap(table) => Some(table.bindings()[0].id),
+                _ => None,
+            })
+            .expect("a mounted shortcut");
+        for code in ["KeyV", "Period", ""] {
+            assert!(c.component_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                &EventPayload::key_command(id, code),
+            ));
+            assert_eq!(
+                texts(&c.commit().unwrap()),
+                [format!("mod+shift+v: {code}")]
+            );
+        }
+        assert_eq!(
+            EventPayload::key_command(17, "KeyV"),
+            EventPayload::Value(crate::PayloadValue::Number(17.0)),
+        );
+    }
+
     #[test]
     fn jss_shortcuts_bound_before_any_view_stay_beside_the_views() {
         use crate::keymap::{KeyBinding, Keymap, Keystroke, When};

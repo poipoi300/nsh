@@ -74,6 +74,9 @@ pub struct KeyEvent {
     /// a named key (`"Enter"`, `"ArrowLeft"`, `"Backspace"`), as the web's
     /// `KeyboardEvent.key`.
     pub key: String,
+    /// The key's physical identity in DOM `KeyboardEvent.code` spelling
+    /// (such as `"KeyV"`). Empty when the source has no physical code.
+    pub code: String,
     /// Whether the platform's command modifier is held (⌘ on Apple
     /// platforms, Ctrl elsewhere).
     pub mod_key: bool,

@@ -8716,6 +8716,17 @@ class Player {
     return this.wasm.nsh_key(code, mods, (editing ? 1 : 0) | (control ? 2 : 0), e.repeat ? 1 : 0);
   }
 
+  /** A Rust view's binding can see the physical code. JS bindings still
+   * receive their original numeric onKeyCommand payload. */
+  keyCommand(id, e) {
+    const code = typeof e.code === "string" ? e.code : "";
+    if (id >= 0x80000000 && id < 0xFFFFFFFF && code) {
+      this.event(ROOT_ID, "onKeyCommand", { id, code });
+    } else {
+      this.call((w) => w.nsh_key_command(id));
+    }
+  }
+
   keyDown(e) {
     if (this.wasm) this.modifiersChanged(e);
     if (!this.wasm || !this.takesKeys()) return;
@@ -8736,12 +8747,11 @@ class Player {
     // reported. On a control, Return and Space fire only the focus' own.
     const found = this.shortcut(e, editing, control);
     if (found <= -3) {
-      const id = -3 - found;
-      this.call((w) => w.nsh_key_command(id));
+      this.keyCommand(-3 - found, e);
     } else if (found !== -1) {
       e.preventDefault();
       e.stopPropagation();
-      if (found >= 0) this.call((w) => w.nsh_key_command(found));
+      if (found >= 0) this.keyCommand(found, e);
       return;
     }
     if (e.defaultPrevented || e.isComposing) return;

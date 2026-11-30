@@ -400,3 +400,15 @@ fn a_paste_reports_what_was_left_out() {
         (usize::MAX, usize::MAX)
     );
 }
+
+#[test]
+fn a_view_shortcut_keeps_the_browsers_physical_code() {
+    let id = 1_u32 << 31;
+    assert_eq!(
+        payload(EventKind::KeyCommand, json!({ "id": id, "code": "KeyV" })),
+        Some(EventPayload::Map(vec![
+            ("id", PayloadValue::Number(f64::from(id))),
+            ("code", PayloadValue::Str("KeyV".into())),
+        ]))
+    );
+}

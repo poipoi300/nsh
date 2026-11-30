@@ -817,6 +817,39 @@ impl PasteDropped {
 }
 
 impl EventPayload {
+    /// A shortcut matched by the platform with its DOM physical key code.
+    /// JS bindings keep their numeric payload. View bindings can also
+    /// report a code when the source supplies one.
+    pub fn key_command(binding: u32, code: &str) -> Self {
+        let id = PayloadValue::Number(f64::from(binding));
+        if binding < crate::element::keys::FIRST_ID || code.is_empty() || binding == u32::MAX {
+            return Self::Value(id);
+        }
+        Self::Map(vec![
+            ("id", id),
+            ("code", PayloadValue::Str(code.to_owned())),
+        ])
+    }
+
+    pub(crate) fn key_command_parts(&self) -> Option<(u32, &str)> {
+        match self {
+            Self::Value(PayloadValue::Number(binding)) => Some((*binding as u32, "")),
+            Self::Map(fields) => {
+                let mut binding = None;
+                let mut code = "";
+                for (name, value) in fields {
+                    match (*name, value) {
+                        ("id", PayloadValue::Number(id)) => binding = Some(*id as u32),
+                        ("code", PayloadValue::Str(value)) => code = value,
+                        _ => {}
+                    }
+                }
+                Some((binding?, code))
+            }
+            _ => None,
+        }
+    }
+
     /// An `onPaste` payload of fields (`text`; a reported paste with no
     /// payload is an empty one) made a [`EventPayload::Paste`], as handlers
     /// read it (`files` and `uris` always there).

@@ -6656,10 +6656,9 @@ impl<M: TextEngine> Core<M> {
             }
             // A view's shortcut runs here; JS's go to JS.
             EventKind::KeyCommand if id == crate::ROOT_ID => {
-                let EventPayload::Value(crate::PayloadValue::Number(binding)) = payload else {
+                let Some((binding, code)) = payload.key_command_parts() else {
                     return false;
                 };
-                let binding = *binding as u32;
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
@@ -6670,7 +6669,7 @@ impl<M: TextEngine> Core<M> {
                 let found = self.components.executor.keys.borrow().handler(binding);
                 // A binding removed since the platform matched it.
                 if let Some((text, handler)) = found {
-                    let result = caught(|| handler(&text));
+                    let result = caught(|| handler(&text, code));
                     self.apply_actions();
                     if let Err(message) = result {
                         log::error!(target: "js", "a keyboard shortcut failed: {message}");

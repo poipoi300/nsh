@@ -355,9 +355,7 @@ pub(crate) fn press(
     if !modifier {
         surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Keyboard));
     }
-    // A binding a previous press's raw dispatch reported must not leave its
-    // shortcut's action silent (`keymap::raw`).
-    crate::keymap::forget(surface);
+    crate::keymap::begin_press(surface, event);
     // A modifier's press is tracked even when nothing raw has the focus (a
     // native field, no focus): the next key event carries it.
     crate::keyboard::track_modifiers(surface, keyval, keycode, true);
@@ -372,11 +370,27 @@ pub(crate) fn press(
         (Some(event), Some(widget)) => crate::chrome::menu_shortcut(surface, widget, event),
         _ => false,
     };
+    let text_field = focus
+        .as_ref()
+        .is_some_and(|focus| focus.is::<gtk::TextView>() || focus.is::<gtk::Text>());
     let Some(view) = focused_stop(surface, focus) else {
         // A native field (or no focus) has no view to notify: the app's
         // bindings first, then the menu's shortcuts, then Tab's traversal.
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
+        }
+        if text_field
+            && let (Some(window), Some(event)) = (&window, event)
+            && crate::keymap::physical_focus_fallback(
+                surface,
+                window,
+                event,
+                keyval,
+                keycode,
+                crate::input::modifiers(modifiers),
+            )
+        {
+            return true;
         }
         if menu_shortcut() {
             return true;
