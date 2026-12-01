@@ -72,6 +72,9 @@ function exercise(Player) {
   // Arabic tatweel (Shift+J) is a letter of no specific script.
   check("Arabic Ctrl+Shift+tatweel", "\u0640", "KeyJ", { shiftKey: true }, "j");
   check("Arabic Ctrl+Shift+V after named keys", "{", "KeyV", { shiftKey: true }, "v");
+  // A decomposed Arabic letter (alef + hamza above) is still Arabic.
+  check("Arabic Ctrl+decomposed alef with hamza", "\u0627\u0654", "KeyH", {}, "h");
+  check("Arabic Ctrl+Shift+V after a decomposed letter", "{", "KeyV", { shiftKey: true }, "v");
   // A shifted Latin letter is fresh evidence of a Latin layout.
   check("AZERTY Ctrl+Shift+A", "A", "KeyQ", { shiftKey: true }, "a");
   check("AZERTY Ctrl+Shift+?", "?", "KeyM", { shiftKey: true }, "m", true);

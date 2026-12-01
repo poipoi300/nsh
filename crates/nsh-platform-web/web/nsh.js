@@ -612,9 +612,10 @@ try {
   // No layout map outside a top-level secure context: wait for a key.
 }
 
-/** A Unicode letter with a specific script other than Latin. */
+/** A Unicode letter with a specific script other than Latin, with any marks
+ * after it (decomposed Arabic alef with hamza above). */
 function nonLatinLetter(key) {
-  return /^(?![\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}])\p{L}$/u.test(key);
+  return /^(?![\p{Script=Latin}\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}])\p{L}\p{M}*$/u.test(key);
 }
 
 /** The logical V, or its physical key where the layout has a non-Latin letter. */
