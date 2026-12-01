@@ -69,6 +69,8 @@ function exercise(Player) {
   // Named keys say nothing of the layout's script.
   check("Ctrl+Dead", "Dead", "KeyA", {}, "a", true);
   check("Ctrl+Unidentified", "Unidentified", "KeyQ", {}, "q");
+  // Arabic tatweel (Shift+J) is a letter of no specific script.
+  check("Arabic Ctrl+Shift+tatweel", "\u0640", "KeyJ", { shiftKey: true }, "j");
   check("Arabic Ctrl+Shift+V after named keys", "{", "KeyV", { shiftKey: true }, "v");
   // A shifted Latin letter is fresh evidence of a Latin layout.
   check("AZERTY Ctrl+Shift+A", "A", "KeyQ", { shiftKey: true }, "a");

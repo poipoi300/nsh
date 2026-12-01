@@ -590,9 +590,11 @@ const LAYOUT = { nonLatin: null, seen: false };
 
 /** Learns the layout's script from a letter key typed without Alt or AltGr. */
 function noteLayout(e, k) {
-  // One letter with its marks: named keys (`Dead`, `Unidentified`) and
-  // symbols say nothing of the script.
-  if (e.altKey || !/^Key[A-Z]$/.test(e.code ?? "") || !/^\p{L}\p{M}*$/u.test(k)) return;
+  // One letter of a specific script with its marks: named keys (`Dead`,
+  // `Unidentified`), symbols and script-neutral letters (Arabic tatweel)
+  // say nothing of the layout.
+  if (e.altKey || !/^Key[A-Z]$/.test(e.code ?? "")) return;
+  if (!/^(?![\p{Script=Common}\p{Script=Inherited}\p{Script=Unknown}])\p{L}\p{M}*$/u.test(k)) return;
   if (!APPLE && e.getModifierState?.("AltGraph")) return;
   LAYOUT.nonLatin = nonLatinLetter(k);
   LAYOUT.seen = true;
