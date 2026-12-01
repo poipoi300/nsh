@@ -1619,3 +1619,325 @@ fn inline_html_formatting_holds_markdown() {
         vec![p(vec![Inline::Code { code: "*x*".into() }])]
     );
 }
+
+#[test]
+fn hostile_markdown_shapes_do_not_panic_and_render_readable_text() {
+    let inputs = [
+        ("a\n-|\n- <", "a"),
+        ("a\n-|\n- <a\nb", "a"),
+        ("a\n-:\n- <", "a"),
+        ("> a\n> -|\n> - <", "a"),
+        ("i\n-\n--\ne\n-", "i"),
+        ("i\n=\n==\ne\n=", "i"),
+        ("i\n-\n--\n---\ne\n-", "i"),
+        ("> i\n> -\n> --\n> e\n> -", "i"),
+    ];
+    for (source, expected) in inputs {
+        for (streaming, math, mdx) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let doc = Parser::new()
+                .options(MarkdownOptions {
+                    streaming,
+                    math,
+                    mdx,
+                    ..options()
+                })
+                .markdown(source);
+            let plain = doc.plain_text();
+            assert!(
+                plain.contains(expected),
+                "missing {expected:?} in {plain:?} for {source:?} (streaming={streaming} math={math} mdx={mdx})"
+            );
+        }
+    }
+}
+
+#[test]
+fn deep_nesting_near_and_past_bound_survives_small_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            for n in [1, 31, 32, 33, 63, 64, 65, 128, 1_000, 20_000, 130_000] {
+                let quotes = format!("{}<b>x</b>", ">".repeat(n));
+                let doc = Parser::new().markdown(&quotes);
+                assert!(
+                    doc.plain_text().contains('x'),
+                    "deep quotes ({n}) lost content"
+                );
+            }
+            for n in [31, 32, 33, 63, 64, 65, 2_000] {
+                let lists = format!("{}item", "- ".repeat(n));
+                let doc = Parser::new().markdown(&lists);
+                assert!(
+                    doc.plain_text().contains("item"),
+                    "deep lists ({n}) lost content"
+                );
+            }
+            // Past `to_mdast`'s tree depth limit: degrades to readable plain text.
+            let deep_em = format!("{}hello{}", "*".repeat(400), "*".repeat(400));
+            assert!(Parser::new().markdown(&deep_em).plain_text().contains("hello"));
+
+            let deep_links = format!("{}hello{}", "[".repeat(400), "](https://example.com)".repeat(400));
+            assert!(
+                Parser::new()
+                    .markdown(&deep_links)
+                    .plain_text()
+                    .contains("hello")
+            );
+
+            // Deep HTML, custom containers, and streaming held lines.
+            let deep_html = format!("{}ok{}", "<div>".repeat(2_000), "</div>".repeat(2_000));
+            let _ = Parser::new().markdown(&deep_html);
+
+            let deep_containers = format!("{}inside", ":::note\n".repeat(1_000));
+            let doc = Parser::new()
+                .extension(MarkdownExtension::container("note", "note"))
+                .markdown(&deep_containers);
+            assert!(doc.plain_text().contains("inside"));
+
+            let deep_hold = format!("{}``", "```a\n".repeat(2_000));
+            let _ = Parser::new()
+                .options(MarkdownOptions {
+                    streaming: true,
+                    ..options()
+                })
+                .markdown(&deep_hold);
+
+            // An image before a deeply nested quote stays intact, while an image inside it
+            // past MAX_DEPTH flattens to text (never mounted as an image).
+            let with_image = format!("![a](/work/a.png)\n\n{}<b>x</b>", ">".repeat(20_000));
+            let doc = Parser::new()
+                .options(MarkdownOptions {
+                    math: false,
+                    ..options()
+                })
+                .markdown(&with_image);
+            assert!(matches!(
+                doc.blocks.first(),
+                Some(Block::Paragraph { content })
+                    if matches!(content.as_slice(), [Inline::Image(img)] if img.src == "/work/a.png")
+            ));
+
+            let hidden_image = format!("{}![secret](/work/secret.png)", ">".repeat(20_000));
+            let doc = Parser::new()
+                .options(MarkdownOptions {
+                    math: false,
+                    ..options()
+                })
+                .markdown(&hidden_image);
+            fn has_image(blocks: &[Block]) -> bool {
+                blocks.iter().any(|b| match b {
+                    Block::Paragraph { content } | Block::Heading { content, .. } => {
+                        content.iter().any(|i| matches!(i, Inline::Image(_)))
+                    }
+                    Block::Blockquote { children, .. } | Block::Details { children, .. } => {
+                        has_image(children)
+                    }
+                    Block::List { items, .. } => items.iter().any(|i| has_image(&i.children)),
+                    _ => false,
+                })
+            }
+            assert!(!has_image(&doc.blocks));
+        })
+        .expect("spawn small-stack thread");
+    handle.join().expect("small-stack thread did not panic");
+}
+
+#[test]
+fn normal_markdown_differential_matches_upstream() {
+    let corpus = [
+        "# Heading 1\n\n## Heading 2\n\nParagraph with **bold**, *italic*, ~~strike~~, `code`.",
+        "- one\n- two\n  - nested\n    1. ordered\n    2. second\n- [x] done\n- [ ] todo",
+        "| Col A | Col B |\n| :--- | ---: |\n| 1 | `a\\|b` |\n| 2 | **bold** |",
+        "> Quote line 1\n> > Nested quote\n>\n> - list in quote\n> - second",
+        "> [!NOTE]\n> Alert content with [link](https://example.com) and ![img](https://example.com/a.png).",
+        "```rust title=main.rs\nfn main() {\n    println!(\"hi\");\n}\n```",
+        "Reference [example][ref] and footnote[^1].\n\n[ref]: https://example.com \"Title\"\n[^1]: Footnote body.",
+        "Math $a + b = c$ and display:\n\n$$\nx^2 + y^2 = z^2\n$$",
+        "---\ntitle: Hello\n---\n\nBody after frontmatter.",
+        "HTML <details><summary>More</summary>\n\nInner **markdown**.\n\n</details>",
+        "Setext H1\n=========\n\nSetext H2\n---------\n\n---\n\nAfter rule.",
+        "Autolink https://example.com/path and user@example.com.",
+        "Escapes \\*not italic\\* and entities &amp; &#123; &#x7D;.",
+        "Hard break  \nnext line\\\nthird line.",
+        "<b>bold html</b> and <a href=\"https://example.com\">link</a>.",
+    ];
+
+    let mut opts = markdown::ParseOptions::gfm();
+    opts.constructs.math_text = true;
+    opts.constructs.math_flow = true;
+    opts.constructs.frontmatter = true;
+    let mut up_opts = upstream_markdown::ParseOptions::gfm();
+    up_opts.constructs.math_text = true;
+    up_opts.constructs.math_flow = true;
+    up_opts.constructs.frontmatter = true;
+
+    for sample in corpus {
+        let ours = markdown::to_mdast(sample, &opts).expect("vendored parse");
+        let upstream = upstream_markdown::to_mdast(sample, &up_opts).expect("upstream parse");
+        assert_eq!(
+            format!("{ours:?}"),
+            format!("{upstream:?}"),
+            "AST mismatch on corpus sample: {sample:?}"
+        );
+    }
+
+    // Also test exact parity for blockquotes and lists up to MAX_DEPTH (32).
+    for depth in [1, 8, 16, 32] {
+        let quotes = format!("{}hello **world**", "> ".repeat(depth));
+        let ours = markdown::to_mdast(&quotes, &opts).unwrap();
+        let upstream = upstream_markdown::to_mdast(&quotes, &up_opts).unwrap();
+        assert_eq!(format!("{ours:?}"), format!("{upstream:?}"));
+
+        let lists = format!("{}item", "- ".repeat(depth));
+        let ours = markdown::to_mdast(&lists, &opts).unwrap();
+        let upstream = upstream_markdown::to_mdast(&lists, &up_opts).unwrap();
+        assert_eq!(format!("{ours:?}"), format!("{upstream:?}"));
+    }
+
+    // Differential check over 2,000 generated normal markdown documents.
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let fragments = [
+        "# Title\n\n",
+        "## Sub\n\n",
+        "Paragraph with **bold** and *em* and `code`.\n\n",
+        "A [link](https://example.com) and ~~del~~.\n\n",
+        "- item a\n- item b\n\n",
+        "1. first\n2. second\n\n",
+        "> quoted text\n\n",
+        "| h1 | h2 |\n| - | - |\n| c1 | c2 |\n\n",
+        "```js\nconst x = 1;\n```\n\n",
+        "---\n\n",
+        "Inline $x+1$ formula.\n\n",
+        "Footnote[^f].\n\n[^f]: note text.\n\n",
+    ];
+    let mut doc = String::new();
+    for _ in 0..2_000 {
+        doc.clear();
+        let parts = 1 + (next() as usize % 6);
+        for _ in 0..parts {
+            doc.push_str(fragments[next() as usize % fragments.len()]);
+        }
+        let ours = markdown::to_mdast(&doc, &opts).expect("vendored generated");
+        let upstream = upstream_markdown::to_mdast(&doc, &up_opts).expect("upstream generated");
+        assert_eq!(
+            format!("{ours:?}"),
+            format!("{upstream:?}"),
+            "AST mismatch on generated doc: {doc:?}"
+        );
+    }
+}
+
+#[test]
+fn fuzz_parser_markdown_thousands_of_cases_no_panic() {
+    const TOKENS: &[&str] = &[
+        "\n",
+        "\r\n",
+        "-",
+        "--",
+        "---",
+        "=",
+        "==",
+        "|",
+        ":",
+        ">",
+        "> ",
+        "- ",
+        "* ",
+        "1. ",
+        "[^a]:",
+        "[^a]",
+        "<",
+        "</",
+        "<b>",
+        "</b>",
+        "<a ",
+        "<US tech>",
+        "<!--",
+        "-->",
+        "`",
+        "```",
+        "~",
+        "~~",
+        "*",
+        "**",
+        "_",
+        "[",
+        "]",
+        "(",
+        ")",
+        "{",
+        "}",
+        "$",
+        "$$",
+        "\\(",
+        "\\)",
+        "\\[",
+        "\\]",
+        "#",
+        "\\",
+        " ",
+        "\t",
+        "a",
+        "i",
+        "e",
+        "x",
+        "https://example.com",
+        "中文",
+        "。",
+        ":::note\n",
+        ":::\n",
+    ];
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut state: u64 = 0xfeed_face_cafe_beef;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let parser_default =
+                Parser::new().extension(MarkdownExtension::container("note", "note"));
+            let parser_streaming = Parser::new().options(MarkdownOptions {
+                streaming: true,
+                ..options()
+            });
+            let parser_mdx = Parser::new().options(MarkdownOptions {
+                mdx: true,
+                frontmatter: true,
+                ..options()
+            });
+
+            let mut buf = String::new();
+            for i in 0..5_000 {
+                buf.clear();
+                let len = if i < 4_000 {
+                    1 + (next() as usize % 20)
+                } else {
+                    15 + (next() as usize % 60)
+                };
+                for _ in 0..len {
+                    buf.push_str(TOKENS[next() as usize % TOKENS.len()]);
+                }
+                let _ = parser_default.markdown(&buf);
+                let _ = parser_streaming.markdown(&buf);
+                if i % 5 == 0 {
+                    let _ = parser_mdx.markdown(&buf);
+                }
+            }
+        })
+        .expect("spawn fuzz thread");
+    handle.join().expect("parser fuzz thread panicked");
+}

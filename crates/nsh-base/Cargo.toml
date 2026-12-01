@@ -78,6 +78,8 @@ nsh-core = { workspace = true, features = ["declarations"] }
 # before nsh-js is on crates.io.
 nsh-engine = { path = "../nsh-engine", default-features = false }
 nsh-testing = { path = "../nsh-testing", default-features = false }
+# Upstream markdown-rs for differential testing against the vendored copy.
+upstream-markdown = { package = "markdown", version = "1.0.0" }
 
 [[test]]
 name = "base"

@@ -3770,6 +3770,7 @@ dependencies = [
  "markup5ever_rcdom",
  "nsh-core",
  "nsh-engine",
+ "nsh-markdown",
  "nsh-testing",
  "ratex-font",
  "ratex-layout",
@@ -4060,6 +4061,15 @@ dependencies = [
  "syn 2.0.119",
  "ttf-parser",
  "wuff",
+]
+
+[[package]]
+name = "nsh-markdown"
+version = "1.0.0"
+dependencies = [
+ "log",
+ "serde",
+ "unicode-id",
 ]
 
 [[package]]

@@ -31,7 +31,7 @@ mod tests;
 
 /// Elements below this depth are not read: the tree is walked recursively,
 /// and malformed or hostile input may nest without bound.
-const MAX_DEPTH: usize = 256;
+const MAX_DEPTH: usize = 64;
 
 /// Columns a cell's `colspan` spans at most.
 const MAX_COLSPAN: usize = 64;

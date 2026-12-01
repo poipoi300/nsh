@@ -29,7 +29,7 @@ pub(super) struct Container {
 /// `source` split at the containers `extensions` declare.
 pub(super) fn split(source: &str, extensions: &[MarkdownExtension]) -> Vec<Segment> {
     let lines = lines(source);
-    segments(source, &lines, 0, lines.len(), extensions)
+    segments(source, &lines, 0, lines.len(), extensions, 0)
 }
 
 /// A line of the source: its range without the line ending, and where the
@@ -63,11 +63,17 @@ fn segments(
     from: usize,
     to: usize,
     extensions: &[MarkdownExtension],
+    depth: usize,
 ) -> Vec<Segment> {
     let mut out = Vec::new();
     let Some(first) = lines.get(from) else {
         return out;
     };
+    if depth >= super::MAX_DEPTH {
+        let end = lines[to - 1].next;
+        push_markdown(source, first.start..end.max(first.start), &mut out);
+        return out;
+    }
     let mut markdown_start = first.start;
     let mut fence: Option<(u8, usize)> = None;
     let mut i = from;
@@ -106,7 +112,7 @@ fn segments(
         out.push(Segment::Container(Container {
             name: ext.name.to_string(),
             attributes,
-            children: segments(source, lines, i + 1, close, extensions),
+            children: segments(source, lines, i + 1, close, extensions, depth + 1),
         }));
         i = close + 1;
         markdown_start = lines.get(i).map_or(source.len(), |l| l.start);

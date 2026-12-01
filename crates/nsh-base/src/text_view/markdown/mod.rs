@@ -46,6 +46,10 @@ const MAX_DEPTH: usize = 32;
 
 /// Markdown `source` read with `parser`'s options, extensions and plugins.
 pub(crate) fn parse(parser: &Parser, source: &str) -> Document {
+    parse_at(parser, source, 0)
+}
+
+fn parse_at(parser: &Parser, source: &str, depth: usize) -> Document {
     let mut source = if source.contains('\r') {
         Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -100,7 +104,7 @@ pub(crate) fn parse(parser: &Parser, source: &str) -> Document {
         }
     }
 
-    let mut converter = Converter::new(parser, &trees);
+    let mut converter = Converter::new(parser, &trees, depth);
     let mut blocks = Vec::new();
     let mut next = 0;
     converter.segments(&segments, &trees, &mut next, &mut blocks);
@@ -221,24 +225,34 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
     let mdx = parser.options.mdx;
     match markdown::to_mdast(text, &options(parser, first, mdx)) {
         Ok(root) => root,
-        // Only MDX fails (JSX not closed yet, a stray `{`): the text is
-        // then read as Markdown.
+        // MDX errors (JSX not closed yet, a stray `{`) retry as plain Markdown;
+        // any non-MDX failure (depth bound or internal parser error) degrades to
+        // readable plain text rather than crashing the engine or wasm module.
         Err(err) => {
-            log::debug!("TextView: MDX not read ({err}), read as Markdown");
-            markdown::to_mdast(text, &options(parser, first, false)).unwrap_or_else(|_| {
-                Node::Root(mdast::Root {
-                    children: vec![Node::Paragraph(mdast::Paragraph {
-                        children: vec![Node::Text(mdast::Text {
-                            value: text.to_owned(),
-                            position: None,
-                        })],
-                        position: None,
-                    })],
-                    position: None,
-                })
-            })
+            if mdx {
+                log::debug!("TextView: MDX not read ({err}), read as Markdown");
+                if let Ok(root) = markdown::to_mdast(text, &options(parser, first, false)) {
+                    return root;
+                }
+            } else {
+                log::debug!("TextView: Markdown not read ({err}), showing plain text");
+            }
+            plain_text_root(text)
         }
     }
+}
+
+fn plain_text_root(text: &str) -> Node {
+    Node::Root(mdast::Root {
+        children: vec![Node::Paragraph(mdast::Paragraph {
+            children: vec![Node::Text(mdast::Text {
+                value: text.to_owned(),
+                position: None,
+            })],
+            position: None,
+        })],
+        position: None,
+    })
 }
 
 /// `markdown-rs`'s options for `parser`'s.
@@ -327,7 +341,7 @@ struct Converter<'a> {
 }
 
 impl<'a> Converter<'a> {
-    fn new(parser: &'a Parser, trees: &'a [Tree<'a>]) -> Self {
+    fn new(parser: &'a Parser, trees: &'a [Tree<'a>], depth: usize) -> Self {
         let mut converter = Self {
             parser,
             source: "",
@@ -336,7 +350,7 @@ impl<'a> Converter<'a> {
             footnote_order: Vec::new(),
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
-            depth: 0,
+            depth,
         };
         for tree in trees {
             converter.collect(tree.source, &tree.root);
@@ -575,9 +589,12 @@ impl<'a> Converter<'a> {
                     // Markdown, the tag text.
                     if self.depth < MAX_DEPTH {
                         out.extend(
-                            self.parser
-                                .markdown(&format!("\\{}", h.value.trim_start()))
-                                .blocks,
+                            parse_at(
+                                self.parser,
+                                &format!("\\{}", h.value.trim_start()),
+                                self.depth + 1,
+                            )
+                            .blocks,
                         );
                     } else {
                         out.push(Block::Paragraph {

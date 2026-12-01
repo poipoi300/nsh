@@ -17,18 +17,40 @@ use super::{
 
 /// `source` with the syntax its last block leaves open closed.
 pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
-    let tail_start = match last_block(source) {
-        Last::Block(start) => start,
-        Last::Fenced => return Cow::Borrowed(source),
-        Last::Hold(at) => {
-            // The rest is repaired as if the held line had not arrived.
-            let kept = source[..at].trim_end();
-            return Cow::Owned(repair_streaming(kept).into_owned());
+    let mut active = source;
+    let mut trimmed = false;
+    let tail_start = loop {
+        match last_block(active) {
+            Last::Block(start) => break start,
+            Last::Fenced => {
+                return if trimmed {
+                    Cow::Owned(active.to_owned())
+                } else {
+                    Cow::Borrowed(source)
+                };
+            }
+            Last::Hold(at) => {
+                // The rest is repaired as if the held line had not arrived.
+                let kept = active[..at].trim_end();
+                if kept.len() == active.len() {
+                    return if trimmed {
+                        Cow::Owned(active.to_owned())
+                    } else {
+                        Cow::Borrowed(source)
+                    };
+                }
+                active = kept;
+                trimmed = true;
+            }
         }
     };
-    let tail = &source[tail_start..];
+    let tail = &active[tail_start..];
     if tail.trim().is_empty() {
-        return Cow::Borrowed(source);
+        return if trimmed {
+            Cow::Owned(active.to_owned())
+        } else {
+            Cow::Borrowed(source)
+        };
     }
     let repaired = match table(tail) {
         Some(table) => table,
@@ -40,15 +62,23 @@ pub(crate) fn repair_streaming(source: &str) -> Cow<'_, str> {
             // Checked again after the repair, which may leave a marker
             // alone (`- **` without its `**`).
             while let Some(at) = held_line(&text) {
-                text = inline(text[..at].trim_end());
+                let next = inline(text[..at].trim_end());
+                if next == text {
+                    break;
+                }
+                text = next;
             }
             text
         }
     };
     if repaired == tail {
-        Cow::Borrowed(source)
+        if trimmed {
+            Cow::Owned(active.to_owned())
+        } else {
+            Cow::Borrowed(source)
+        }
     } else {
-        Cow::Owned(format!("{}{repaired}", &source[..tail_start]))
+        Cow::Owned(format!("{}{repaired}", &active[..tail_start]))
     }
 }
 
