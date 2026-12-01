@@ -80,7 +80,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
     while index < tokenizer.events.len() {
         let event = &tokenizer.events[index];
 
-        if event.kind == Kind::Enter && event.name == Name::Data {
+        if event.kind == Kind::Enter && event.name == Name::Data && event.link.is_none() {
             // Move to exit.
             index += 1;
 
@@ -89,6 +89,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
             // Find the farthest `data` event exit event.
             while exit_index + 1 < tokenizer.events.len()
                 && tokenizer.events[exit_index + 1].name == Name::Data
+                && tokenizer.events[exit_index + 1].link.is_none()
             {
                 exit_index += 2;
             }

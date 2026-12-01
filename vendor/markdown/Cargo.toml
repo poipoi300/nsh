@@ -1,3 +1,7 @@
+# Vendored from crates.io `markdown` 1.0.0 (MIT)
+# Checksum: a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb
+# Upstream VCS commit: 1506572f9b406431402928f3a8b3df0b4ae2d8f5
+# See UPSTREAM.md for the list of hardening patches against upstream 1.0.0.
 [package]
 name = "nsh-markdown"
 version = "1.0.0"

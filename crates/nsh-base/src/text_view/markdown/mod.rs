@@ -32,7 +32,10 @@ pub(crate) use self::streaming::repair_streaming;
 use self::{container::Segment, offsets::Inserted};
 use super::{
     Parser,
-    common::{self, Slugger},
+    common::{
+        self, MAX_DOCUMENT_TABLE_CELLS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Slugger,
+        table_rows_to_paragraph,
+    },
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, Inline,
         ListItem, Table, TableCell, inline_text,
@@ -223,7 +226,7 @@ fn definitions(trees: &[Tree<'_>]) -> String {
 
 fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
     let mdx = parser.options.mdx;
-    match markdown::to_mdast(text, &options(parser, first, mdx)) {
+    match call_to_mdast(text, &options(parser, first, mdx)) {
         Ok(root) => root,
         // MDX errors (JSX not closed yet, a stray `{`) retry as plain Markdown;
         // any non-MDX failure (depth bound or internal parser error) degrades to
@@ -231,7 +234,7 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
         Err(err) => {
             if mdx {
                 log::debug!("TextView: MDX not read ({err}), read as Markdown");
-                if let Ok(root) = markdown::to_mdast(text, &options(parser, first, false)) {
+                if let Ok(root) = call_to_mdast(text, &options(parser, first, false)) {
                     return root;
                 }
             } else {
@@ -242,15 +245,53 @@ fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
     }
 }
 
+fn call_to_mdast(text: &str, opts: &ParseOptions) -> Result<Node, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            markdown::to_mdast(text, opts)
+        })) {
+            Ok(Ok(root)) => Ok(root),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(_) => Err("markdown parser panicked".to_owned()),
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        markdown::to_mdast(text, opts).map_err(|err| err.to_string())
+    }
+}
+
 fn plain_text_root(text: &str) -> Node {
-    Node::Root(mdast::Root {
-        children: vec![Node::Paragraph(mdast::Paragraph {
-            children: vec![Node::Text(mdast::Text {
-                value: text.to_owned(),
-                position: None,
-            })],
+    let mut blocks = Vec::new();
+    let mut paragraph_children = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            if !paragraph_children.is_empty() {
+                blocks.push(Node::Paragraph(mdast::Paragraph {
+                    children: std::mem::take(&mut paragraph_children),
+                    position: None,
+                }));
+            }
+            continue;
+        }
+        if !paragraph_children.is_empty() {
+            paragraph_children.push(Node::Break(mdast::Break { position: None }));
+        }
+        paragraph_children.push(Node::Text(mdast::Text {
+            value: line.to_owned(),
             position: None,
-        })],
+        }));
+    }
+    if !paragraph_children.is_empty() {
+        blocks.push(Node::Paragraph(mdast::Paragraph {
+            children: paragraph_children,
+            position: None,
+        }));
+    }
+    Node::Root(mdast::Root {
+        children: blocks,
         position: None,
     })
 }
@@ -338,6 +379,8 @@ struct Converter<'a> {
     slugger: Slugger,
     /// How deep the reading is.
     depth: usize,
+    /// Padded table cells materialized so far across this document (GFM + HTML).
+    table_cells_used: usize,
 }
 
 impl<'a> Converter<'a> {
@@ -351,6 +394,7 @@ impl<'a> Converter<'a> {
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
             depth,
+            table_cells_used: 0,
         };
         for tree in trees {
             converter.collect(tree.source, &tree.root);
@@ -496,11 +540,17 @@ impl<'a> Converter<'a> {
     }
 
     fn read_blocks(&mut self, nodes: &[Node], out: &mut Vec<Block>) {
+        let closes = self.matching_closes(nodes);
         let mut i = 0;
         while i < nodes.len() {
             if let Some(block) = self.offer_block(&nodes[i]) {
                 out.push(block);
-            } else if let Some(close) = self.html_element(nodes, i, out) {
+            } else if let Some(close) = closes
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|close| self.html_element(nodes, i, close, out))
+            {
                 i = close;
             } else {
                 self.convert_block(&nodes[i], out);
@@ -602,7 +652,11 @@ impl<'a> Converter<'a> {
                         });
                     }
                 } else if self.parser.options.html {
-                    out.extend(html::blocks(self.parser, &h.value));
+                    out.extend(html::blocks_with_budget(
+                        self.parser,
+                        &h.value,
+                        &mut self.table_cells_used,
+                    ));
                 } else {
                     out.push(Block::Paragraph {
                         content: literal_lines(&h.value),
@@ -610,7 +664,7 @@ impl<'a> Converter<'a> {
                 }
             }
             Node::ThematicBreak(_) => out.push(Block::Rule),
-            Node::Table(table) => out.push(self.table(table)),
+            Node::Table(table) => self.table(table, out),
             Node::Yaml(yaml) => out.push(Block::Custom(
                 CustomNode::new("frontmatter").with_text(&yaml.value),
             )),
@@ -678,21 +732,46 @@ impl<'a> Converter<'a> {
         })
     }
 
-    fn table(&mut self, table: &mdast::Table) -> Block {
+    fn table(&mut self, table: &mdast::Table, out: &mut Vec<Block>) {
         let mut rows = table.children.iter().filter_map(|row| match row {
             Node::TableRow(row) => Some(row),
             _ => None,
         });
         let head: Vec<TableCell> = rows.next().map(|r| self.row(r)).unwrap_or_default();
         let width = head.len();
-        let rows = rows
-            .map(|row| {
-                let mut cells = self.row(row);
+        let remaining = MAX_DOCUMENT_TABLE_CELLS
+            .saturating_sub(self.table_cells_used)
+            .min(MAX_TABLE_CELLS);
+        if width == 0 {
+            return;
+        }
+        if width > MAX_TABLE_COLUMNS || width > remaining {
+            let mut all_rows = Vec::new();
+            all_rows.push(head);
+            for row in rows {
+                all_rows.push(self.row(row));
+            }
+            if let Some(block) = table_rows_to_paragraph(all_rows.iter().map(Vec::as_slice)) {
+                out.push(block);
+            }
+            return;
+        }
+        let max_body_rows = (remaining / width).saturating_sub(1);
+        let mut body_rows = Vec::new();
+        let mut overflow = Vec::new();
+        for (idx, row) in rows.enumerate() {
+            let mut cells = self.row(row);
+            if idx < max_body_rows {
                 cells.resize_with(width, TableCell::default);
-                cells
-            })
-            .collect();
-        Block::Table(Table {
+                body_rows.push(cells);
+            } else {
+                overflow.push(cells);
+            }
+        }
+        self.table_cells_used = self
+            .table_cells_used
+            .saturating_add(width.saturating_mul(1 + body_rows.len()));
+        out.push(Block::Table(Table {
             align: table
                 .align
                 .iter()
@@ -704,8 +783,11 @@ impl<'a> Converter<'a> {
                 })
                 .collect(),
             head,
-            rows,
-        })
+            rows: body_rows,
+        }));
+        if let Some(block) = table_rows_to_paragraph(overflow.iter().map(Vec::as_slice)) {
+            out.push(block);
+        }
     }
 
     fn row(&mut self, row: &mdast::TableRow) -> Vec<TableCell> {
@@ -721,21 +803,26 @@ impl<'a> Converter<'a> {
     /// own with Markdown between them (`<details>`, a blank line, Markdown,
     /// `</details>`): read as one element holding the Markdown's blocks.
     /// Returns the index of its closing tag.
-    fn html_element(&mut self, nodes: &[Node], at: usize, out: &mut Vec<Block>) -> Option<usize> {
+    fn html_element(
+        &mut self,
+        nodes: &[Node],
+        at: usize,
+        close: usize,
+        out: &mut Vec<Block>,
+    ) -> Option<usize> {
         if !self.parser.options.html {
             return None;
         }
         let Node::Html(open) = &nodes[at] else {
             return None;
         };
-        let name = unclosed_element(&open.value).filter(|name| self.is_element(name))?;
-        let close = matching_close(nodes, at, name)?;
         let Node::Html(close_node) = &nodes[close] else {
             return None;
         };
-        let mut element = html::blocks(
+        let mut element = html::blocks_with_budget(
             self.parser,
             &format!("{}\n{}", open.value, close_node.value.trim()),
+            &mut self.table_cells_used,
         );
         let children = match element.last_mut() {
             Some(Block::Details { children, .. })
@@ -775,13 +862,19 @@ impl<'a> Converter<'a> {
     }
 
     fn read_inlines(&mut self, nodes: &[Node]) -> Vec<Inline> {
+        let closes = self.matching_closes(nodes);
         let mut out = Vec::new();
         let mut i = 0;
         while i < nodes.len() {
             let node = &nodes[i];
             if let Some(inline) = self.offer_inline(node) {
                 push(&mut out, inline);
-            } else if let Some((close, fragment)) = self.inline_element(nodes, i) {
+            } else if let Some((close, fragment)) = closes
+                .get(i)
+                .copied()
+                .flatten()
+                .and_then(|close| self.inline_element(nodes, i, close))
+            {
                 match self.formatting_element(nodes, i, close) {
                     Some(inline) => out.push(inline),
                     None => extend(&mut out, html::inlines(self.parser, fragment)),
@@ -795,18 +888,48 @@ impl<'a> Converter<'a> {
         out
     }
 
+    /// Precompute matching closing sibling indices for every unclosed HTML tag
+    /// in `nodes` in O(N) time instead of rescanning from each opening tag.
+    fn matching_closes(&self, nodes: &[Node]) -> Vec<Option<usize>> {
+        if !self.parser.options.html {
+            return Vec::new();
+        }
+        let mut html_count = 0usize;
+        for node in nodes {
+            if matches!(node, Node::Html(_)) {
+                html_count += 1;
+                if html_count >= 2 {
+                    break;
+                }
+            }
+        }
+        if html_count < 2 {
+            return Vec::new();
+        }
+        let mut closes = vec![None; nodes.len()];
+        let mut stacks: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, node) in nodes.iter().enumerate() {
+            let Node::Html(html) = node else { continue };
+            if let Some(name) = unclosed_element(&html.value).filter(|n| self.is_element(n)) {
+                stacks.entry(name.to_ascii_lowercase()).or_default().push(i);
+            } else if let Some(name) = closing_tag_name(&html.value)
+                && self.is_element(name)
+                && let Some(stack) = stacks.get_mut(&name.to_ascii_lowercase())
+                && let Some(open) = stack.pop()
+            {
+                closes[open] = Some(i);
+            }
+        }
+        closes
+    }
+
     /// An HTML element in text, `<b>x</b>`: its tags are nodes of their
     /// own, so the source from its opening tag to its closing tag is read
     /// as one fragment. Returns the index of the closing tag.
-    fn inline_element(&self, nodes: &[Node], at: usize) -> Option<(usize, &'a str)> {
-        let Node::Html(open) = &nodes[at] else {
-            return None;
-        };
+    fn inline_element(&self, nodes: &[Node], at: usize, close: usize) -> Option<(usize, &'a str)> {
         if !self.parser.options.html {
             return None;
         }
-        let name = unclosed_element(&open.value).filter(|name| self.is_element(name))?;
-        let close = matching_close(nodes, at, name)?;
         let start = nodes[at].position()?.start.offset;
         let end = nodes[close].position()?.end.offset;
         Some((close, self.source.get(start..end)?))
@@ -1099,33 +1222,33 @@ fn unclosed_element(html: &str) -> Option<&str> {
     if inner[..tag_end].ends_with('/') {
         return None;
     }
-    let closing = format!("</{}", name.to_ascii_lowercase());
-    (!inner.to_ascii_lowercase().contains(&closing)).then_some(name)
+    (!contains_closing_prefix(inner, name)).then_some(name)
 }
 
-/// Whether `html` is the closing tag of `name` (`</details>`).
-fn is_closing_tag(html: &str, name: &str) -> bool {
+/// Whether `haystack` contains `</{name}` ASCII case-insensitively without allocating.
+fn contains_closing_prefix(haystack: &str, name: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = name.as_bytes();
+    let needle_len = 2 + nb.len();
+    if hb.len() < needle_len {
+        return false;
+    }
+    for i in 0..=hb.len() - needle_len {
+        if hb[i] == b'<' && hb[i + 1] == b'/' && hb[i + 2..i + needle_len].eq_ignore_ascii_case(nb)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The tag name if `html` is a standalone closing tag (`</details>`).
+fn closing_tag_name(html: &str) -> Option<&str> {
     html.trim()
         .strip_prefix("</")
         .and_then(|rest| rest.strip_suffix('>'))
-        .is_some_and(|rest| rest.trim().eq_ignore_ascii_case(name))
-}
-
-/// The sibling that closes the element `nodes[open]` opens.
-fn matching_close(nodes: &[Node], open: usize, name: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, node) in nodes.iter().enumerate().skip(open + 1) {
-        let Node::Html(html) = node else { continue };
-        if unclosed_element(&html.value).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
-            depth += 1;
-        } else if is_closing_tag(&html.value, name) {
-            if depth == 0 {
-                return Some(i);
-            }
-            depth -= 1;
-        }
-    }
-    None
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
 }
 
 /// Text `text` as written, its line breaks kept.

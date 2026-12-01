@@ -5164,15 +5164,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "markdown"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
-dependencies = [
- "unicode-id",
-]
-
-[[package]]
 name = "markup5ever"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5546,9 +5537,9 @@ dependencies = [
  "html5ever 0.27.0",
  "imara-diff",
  "log",
- "markdown",
  "markup5ever_rcdom",
  "nsh-core",
+ "nsh-markdown",
  "ratex-font",
  "ratex-layout",
  "ratex-parser",
@@ -5706,6 +5697,13 @@ dependencies = [
  "syn 2.0.119",
  "ttf-parser",
  "wuff",
+]
+
+[[package]]
+name = "nsh-markdown"
+version = "1.0.0"
+dependencies = [
+ "unicode-id",
 ]
 
 [[package]]

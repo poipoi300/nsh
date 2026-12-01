@@ -7,8 +7,52 @@ use regex::Regex;
 
 use super::{
     MarkdownExtension,
-    document::{CustomNode, Inline},
+    document::{Block, CustomNode, Inline, TableCell, inline_text},
 };
+
+/// Maximum columns allowed in a materialized `Block::Table`.
+/// Wider tables degrade to readable text lines so padding never blows up memory.
+pub(crate) const MAX_TABLE_COLUMNS: usize = 256;
+
+/// Maximum padded cells (`columns * total_rows`) materialized in a single table.
+pub(crate) const MAX_TABLE_CELLS: usize = 16_384;
+
+/// Maximum padded cells materialized across all tables in a single document.
+pub(crate) const MAX_DOCUMENT_TABLE_CELLS: usize = 32_768;
+
+/// Render unpadded or overflow table rows as readable plain-text lines.
+pub(crate) fn table_rows_to_paragraph<'a>(
+    rows: impl IntoIterator<Item = &'a [TableCell]>,
+) -> Option<Block> {
+    let mut content = Vec::new();
+    let mut cell_text = String::new();
+    let mut line = String::new();
+    for row in rows {
+        line.clear();
+        for cell in row {
+            cell_text.clear();
+            inline_text(&cell.content, &mut cell_text);
+            let trimmed = cell_text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !line.is_empty() {
+                line.push_str(" | ");
+            }
+            line.push_str(trimmed);
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if !content.is_empty() {
+            content.push(Inline::Break);
+        }
+        content.push(Inline::Text {
+            text: std::mem::take(&mut line),
+        });
+    }
+    (!content.is_empty()).then_some(Block::Paragraph { content })
+}
 
 thread_local! {
     /// Compiled patterns by source: a document is read block by block, and

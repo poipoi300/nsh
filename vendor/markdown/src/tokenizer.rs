@@ -176,8 +176,6 @@ struct Progress {
     current: Option<u8>,
     /// Current place in the file.
     point: Point,
-    /// Whether this line is piercing into the current construct with new containers.
-    pierce: bool,
 }
 
 /// A lot of shared fields used to tokenize things.
@@ -269,6 +267,9 @@ pub struct TokenizeState<'a> {
     pub token_5: Name,
     /// Slot for an event name.
     pub token_6: Name,
+    /// Memoized EOF bits for `html_text` constructs that have already scanned
+    /// to EOF without finding their closing delimiter in this tokenizer.
+    pub html_text_eof_mask: u8,
 }
 
 /// A tokenizer itself.
@@ -381,6 +382,7 @@ impl<'a> Tokenizer<'a> {
                 token_4: Name::Data,
                 token_5: Name::Data,
                 token_6: Name::Data,
+                html_text_eof_mask: 0,
             },
             map: EditMap::new(),
             interrupt: false,
@@ -425,6 +427,12 @@ impl<'a> Tokenizer<'a> {
         }
 
         self.account_for_potential_skip();
+    }
+
+    /// Clear recorded line-start skip offsets after a failed root-level
+    /// multi-line attempt (such as unclosed frontmatter).
+    pub fn clear_column_start(&mut self) {
+        self.column_start.clear();
     }
 
     /// Increment the current positional info if we’re right after a line
@@ -565,7 +573,6 @@ impl<'a> Tokenizer<'a> {
             point: self.point.clone(),
             events_len: self.events.len(),
             stack_len: self.stack.len(),
-            pierce: self.pierce,
         }
     }
 
@@ -574,7 +581,6 @@ impl<'a> Tokenizer<'a> {
         self.previous = previous.previous;
         self.current = previous.current;
         self.point = previous.point;
-        self.pierce = previous.pierce;
         debug_assert!(
             self.events.len() >= previous.events_len,
             "expected to restore less events than before"

@@ -57,6 +57,13 @@ use crate::state::{Name as StateName, State};
 use crate::tokenizer::Tokenizer;
 use crate::util::constant::HTML_CDATA_PREFIX;
 
+const COMMENT_NO_CLOSE: u8 = 1 << 0;
+const INSTRUCTION_NO_CLOSE: u8 = 1 << 1;
+const CDATA_NO_CLOSE: u8 = 1 << 2;
+const DECLARATION_NO_CLOSE: u8 = 1 << 3;
+const ATTR_DOUBLE_NO_CLOSE: u8 = 1 << 4;
+const ATTR_SINGLE_NO_CLOSE: u8 = 1 << 5;
+
 /// Start of HTML (text).
 ///
 /// ```markdown
@@ -95,6 +102,9 @@ pub fn open(tokenizer: &mut Tokenizer) -> State {
             State::Next(StateName::HtmlTextTagCloseStart)
         }
         Some(b'?') => {
+            if tokenizer.tokenize_state.html_text_eof_mask & INSTRUCTION_NO_CLOSE != 0 {
+                return State::Nok;
+            }
             tokenizer.consume();
             State::Next(StateName::HtmlTextInstruction)
         }
@@ -120,15 +130,24 @@ pub fn open(tokenizer: &mut Tokenizer) -> State {
 pub fn declaration_open(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         Some(b'-') => {
+            if tokenizer.tokenize_state.html_text_eof_mask & COMMENT_NO_CLOSE != 0 {
+                return State::Nok;
+            }
             tokenizer.consume();
             State::Next(StateName::HtmlTextCommentOpenInside)
         }
         // ASCII alphabetical.
         Some(b'A'..=b'Z' | b'a'..=b'z') => {
+            if tokenizer.tokenize_state.html_text_eof_mask & DECLARATION_NO_CLOSE != 0 {
+                return State::Nok;
+            }
             tokenizer.consume();
             State::Next(StateName::HtmlTextDeclaration)
         }
         Some(b'[') => {
+            if tokenizer.tokenize_state.html_text_eof_mask & CDATA_NO_CLOSE != 0 {
+                return State::Nok;
+            }
             tokenizer.consume();
             State::Next(StateName::HtmlTextCdataOpenInside)
         }
@@ -160,7 +179,10 @@ pub fn comment_open_inside(tokenizer: &mut Tokenizer) -> State {
 /// ```
 pub fn comment(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => {
+            tokenizer.tokenize_state.html_text_eof_mask |= COMMENT_NO_CLOSE;
+            State::Nok
+        }
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlTextComment), State::Nok);
             State::Retry(StateName::HtmlTextLineEndingBefore)
@@ -223,6 +245,7 @@ pub fn cdata_open_inside(tokenizer: &mut Tokenizer) -> State {
             State::Next(StateName::HtmlTextCdataOpenInside)
         }
     } else {
+        tokenizer.tokenize_state.size = 0;
         State::Nok
     }
 }
@@ -235,7 +258,10 @@ pub fn cdata_open_inside(tokenizer: &mut Tokenizer) -> State {
 /// ```
 pub fn cdata(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => {
+            tokenizer.tokenize_state.html_text_eof_mask |= CDATA_NO_CLOSE;
+            State::Nok
+        }
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlTextCdata), State::Nok);
             State::Retry(StateName::HtmlTextLineEndingBefore)
@@ -289,7 +315,11 @@ pub fn cdata_end(tokenizer: &mut Tokenizer) -> State {
 /// ```
 pub fn declaration(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None | Some(b'>') => State::Retry(StateName::HtmlTextEnd),
+        None => {
+            tokenizer.tokenize_state.html_text_eof_mask |= DECLARATION_NO_CLOSE;
+            State::Retry(StateName::HtmlTextEnd)
+        }
+        Some(b'>') => State::Retry(StateName::HtmlTextEnd),
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlTextDeclaration), State::Nok);
             State::Retry(StateName::HtmlTextLineEndingBefore)
@@ -309,7 +339,10 @@ pub fn declaration(tokenizer: &mut Tokenizer) -> State {
 /// ```
 pub fn instruction(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
-        None => State::Nok,
+        None => {
+            tokenizer.tokenize_state.html_text_eof_mask |= INSTRUCTION_NO_CLOSE;
+            State::Nok
+        }
         Some(b'\n') => {
             tokenizer.attempt(State::Next(StateName::HtmlTextInstruction), State::Nok);
             State::Retry(StateName::HtmlTextLineEndingBefore)
@@ -506,7 +539,16 @@ pub fn tag_open_attribute_value_before(tokenizer: &mut Tokenizer) -> State {
             State::Next(StateName::HtmlTextTagOpenAttributeValueBefore)
         }
         Some(b'"' | b'\'') => {
-            tokenizer.tokenize_state.marker = tokenizer.current.unwrap();
+            let marker = tokenizer.current.unwrap();
+            let flag = if marker == b'"' {
+                ATTR_DOUBLE_NO_CLOSE
+            } else {
+                ATTR_SINGLE_NO_CLOSE
+            };
+            if tokenizer.tokenize_state.html_text_eof_mask & flag != 0 {
+                return State::Nok;
+            }
+            tokenizer.tokenize_state.marker = marker;
             tokenizer.consume();
             State::Next(StateName::HtmlTextTagOpenAttributeValueQuoted)
         }
@@ -531,6 +573,12 @@ pub fn tag_open_attribute_value_quoted(tokenizer: &mut Tokenizer) -> State {
     } else {
         match tokenizer.current {
             None => {
+                let flag = if tokenizer.tokenize_state.marker == b'"' {
+                    ATTR_DOUBLE_NO_CLOSE
+                } else {
+                    ATTR_SINGLE_NO_CLOSE
+                };
+                tokenizer.tokenize_state.html_text_eof_mask |= flag;
                 tokenizer.tokenize_state.marker = 0;
                 State::Nok
             }

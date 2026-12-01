@@ -711,3 +711,58 @@ fn mark_colors() {
         vec![Some("rgb(1 2 3)".into()), None]
     );
 }
+
+#[test]
+fn deep_html_nesting_flattens_to_visible_text_on_small_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            for depth in [70usize, 2_000usize] {
+                let html = format!(
+                    "{}<p>visible words</p>{}",
+                    "<div>".repeat(depth),
+                    "</div>".repeat(depth)
+                );
+                let parsed = Parser::new().html(&html);
+                assert!(
+                    parsed.plain_text().contains("visible words"),
+                    "HTML nested {depth} divs deep must keep visible words, got: {parsed:?}"
+                );
+            }
+            let deep_spans = format!(
+                "<p>{}inline words{}</p>",
+                "<span>".repeat(200),
+                "</span>".repeat(200)
+            );
+            let parsed = Parser::new().html(&deep_spans);
+            assert!(
+                parsed.plain_text().contains("inline words"),
+                "deeply nested inline spans must keep visible text"
+            );
+        })
+        .expect("spawn small-stack html thread");
+    handle
+        .join()
+        .expect("small-stack html thread did not panic");
+}
+
+#[test]
+fn oversized_html_table_degrades_without_memory_blowup() {
+    let n = 1_300usize;
+    let html = format!(
+        "<table>\n<tr>{}</tr>\n{}</table>",
+        "<td colspan=64>cell</td>".repeat(n),
+        "<tr></tr>\n".repeat(3 * n)
+    );
+    let parsed = Parser::new().html(&html);
+    let total_cells: usize = parsed
+        .blocks
+        .iter()
+        .map(|b| match b {
+            Block::Table(t) => t.head.len() + t.rows.iter().map(Vec::len).sum::<usize>(),
+            _ => 0,
+        })
+        .sum();
+    assert!(total_cells <= crate::text_view::common::MAX_DOCUMENT_TABLE_CELLS);
+    assert!(parsed.plain_text().contains("cell"));
+}

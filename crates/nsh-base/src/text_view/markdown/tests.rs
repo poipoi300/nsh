@@ -1691,7 +1691,10 @@ fn deep_nesting_near_and_past_bound_survives_small_stack() {
 
             // Deep HTML, custom containers, and streaming held lines.
             let deep_html = format!("{}ok{}", "<div>".repeat(2_000), "</div>".repeat(2_000));
-            let _ = Parser::new().markdown(&deep_html);
+            assert!(
+                Parser::new().markdown(&deep_html).plain_text().contains("ok"),
+                "deep HTML must flatten to readable text instead of dropping content"
+            );
 
             let deep_containers = format!("{}inside", ":::note\n".repeat(1_000));
             let doc = Parser::new()
@@ -1765,6 +1768,16 @@ fn normal_markdown_differential_matches_upstream() {
         "Escapes \\*not italic\\* and entities &amp; &#123; &#x7D;.",
         "Hard break  \nnext line\\\nthird line.",
         "<b>bold html</b> and <a href=\"https://example.com\">link</a>.",
+        // Multi-line container/continuation regression inputs (Round 2 Finding 2):
+        "a\n> ---",
+        "Summary\n> ---\nquoted",
+        "a\n> -\n> b",
+        "\ta\n-\t\ta\n\t\ta",
+        // Valid EOF-memoized inline HTML edge cases:
+        "<!-- a <!-->",
+        "<!-- a <!--->",
+        "<? a ??>",
+        "<![CDATA[ a ]]>",
     ];
 
     let mut opts = markdown::ParseOptions::gfm();
@@ -1786,6 +1799,27 @@ fn normal_markdown_differential_matches_upstream() {
         );
     }
 
+    // Verify rendered structure for the container-continuation regressions explicitly.
+    let quote_rule = Parser::new().markdown("a\n> ---");
+    assert!(
+        matches!(
+            quote_rule.blocks.as_slice(),
+            [Block::Paragraph { .. }, Block::Blockquote { children, .. }]
+                if matches!(children.as_slice(), [Block::Rule])
+        ),
+        "a\\n> --- must produce a quote holding a horizontal rule, got: {quote_rule:?}"
+    );
+    let quote_para = Parser::new().markdown("a\n> -\n> b");
+    assert!(
+        matches!(
+            quote_para.blocks.as_slice(),
+            [Block::Paragraph { .. }, Block::Blockquote { children, .. }]
+                if matches!(children.as_slice(), [Block::List { items, .. }] if items.len() == 1)
+                || matches!(children.as_slice(), [Block::Paragraph { .. }])
+        ),
+        "a\\n> -\\n> b must not split into two paragraphs, got: {quote_para:?}"
+    );
+
     // Also test exact parity for blockquotes and lists up to MAX_DEPTH (32).
     for depth in [1, 8, 16, 32] {
         let quotes = format!("{}hello **world**", "> ".repeat(depth));
@@ -1799,7 +1833,17 @@ fn normal_markdown_differential_matches_upstream() {
         assert_eq!(format!("{ours:?}"), format!("{upstream:?}"));
     }
 
-    // Differential check over 2,000 generated normal markdown documents.
+    // Differential check over 2,000 generated multi-line documents where adjacent lines
+    // directly interact (containers, lazy continuation, setext underlines, thematic breaks,
+    // tables, indented code) without blank lines separating every fragment.
+    // Uses `frontmatter: false` (T3's options) because upstream 1.0.0 has a `column_start`
+    // bug on unclosed `---` frontmatter (fixed here, covered by `harden_tests`).
+    let mut multi_opts = markdown::ParseOptions::gfm();
+    multi_opts.constructs.math_text = true;
+    multi_opts.constructs.math_flow = true;
+    let mut multi_up_opts = upstream_markdown::ParseOptions::gfm();
+    multi_up_opts.constructs.math_text = true;
+    multi_up_opts.constructs.math_flow = true;
     let mut state: u64 = 0x1234_5678_9abc_def0;
     let mut next = || {
         state ^= state << 13;
@@ -1807,35 +1851,207 @@ fn normal_markdown_differential_matches_upstream() {
         state ^= state << 17;
         state
     };
-    let fragments = [
-        "# Title\n\n",
-        "## Sub\n\n",
-        "Paragraph with **bold** and *em* and `code`.\n\n",
-        "A [link](https://example.com) and ~~del~~.\n\n",
-        "- item a\n- item b\n\n",
-        "1. first\n2. second\n\n",
-        "> quoted text\n\n",
-        "| h1 | h2 |\n| - | - |\n| c1 | c2 |\n\n",
-        "```js\nconst x = 1;\n```\n\n",
-        "---\n\n",
-        "Inline $x+1$ formula.\n\n",
-        "Footnote[^f].\n\n[^f]: note text.\n\n",
+    let lines = [
+        "a",
+        "Summary",
+        "> ---",
+        "> -",
+        "> b",
+        "> quoted **text**",
+        "- item a",
+        "- item b",
+        "  continued",
+        "1. first",
+        "2. second",
+        "---",
+        "===",
+        "|",
+        "| h1 | h2 |",
+        "| - | - |",
+        "| c1 | c2 |",
+        "\ta",
+        "-\t\ta",
+        "\t\ta",
+        "# Title",
+        "```js",
+        "const x = 1;",
+        "```",
+        "Inline $x+1$ formula.",
+        "[link](https://example.com)",
+        "<b>bold</b>",
+        "",
     ];
     let mut doc = String::new();
     for _ in 0..2_000 {
         doc.clear();
-        let parts = 1 + (next() as usize % 6);
-        for _ in 0..parts {
-            doc.push_str(fragments[next() as usize % fragments.len()]);
+        let count = 2 + (next() as usize % 8);
+        for i in 0..count {
+            if i > 0 {
+                doc.push('\n');
+            }
+            doc.push_str(lines[next() as usize % lines.len()]);
         }
-        let ours = markdown::to_mdast(&doc, &opts).expect("vendored generated");
-        let upstream = upstream_markdown::to_mdast(&doc, &up_opts).expect("upstream generated");
+        let upstream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            upstream_markdown::to_mdast(&doc, &multi_up_opts)
+        }));
+        let Ok(Ok(upstream)) = upstream else {
+            // Upstream panicked on a hostile combination; vendored must still succeed.
+            let _ = markdown::to_mdast(&doc, &multi_opts);
+            continue;
+        };
+        let ours = markdown::to_mdast(&doc, &multi_opts).expect("vendored generated");
         assert_eq!(
             format!("{ours:?}"),
             format!("{upstream:?}"),
-            "AST mismatch on generated doc: {doc:?}"
+            "AST mismatch on multi-line generated doc: {doc:?}"
         );
     }
+}
+
+#[test]
+fn round2_parser_panics_do_not_panic_under_any_t3_options() {
+    let inputs = [
+        "[x](u (- \n))",
+        "![](a (a@.a\n))",
+        "![](a (\na@.a))",
+        "<![C&#;",
+        "<![CDATA\u{5e3}aaa&;",
+    ];
+    for input in inputs {
+        for streaming in [false, true] {
+            for math in [false, true] {
+                for html in [false, true] {
+                    let opts = MarkdownOptions {
+                        streaming,
+                        math,
+                        html,
+                        frontmatter: false,
+                        mdx: false,
+                        ..options()
+                    };
+                    let doc = Parser::new().options(opts).markdown(input);
+                    let _ = doc.plain_text();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn table_padding_bounds_prevent_memory_blowup_and_preserve_text() {
+    // 1. 96 KB GFM table with ~16,000 header columns and 16,000 short body rows.
+    let n = 16_000usize;
+    let gfm_wide = format!(
+        "{}\n{}\n{}",
+        "|a".repeat(n),
+        "|-".repeat(n),
+        "b\n".repeat(n)
+    );
+    let doc = Parser::new().markdown(&gfm_wide);
+    let total_table_cells: usize = doc
+        .blocks
+        .iter()
+        .map(|b| match b {
+            Block::Table(t) => t.head.len() + t.rows.iter().map(Vec::len).sum::<usize>(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        total_table_cells <= crate::text_view::common::MAX_DOCUMENT_TABLE_CELLS,
+        "table cells exceeded budget: {total_table_cells}"
+    );
+    let plain = doc.plain_text();
+    assert!(plain.contains('a') && plain.contains('b'));
+
+    // 2. 48 KB HTML table with colspan=64 and empty rows alongside a valid image.
+    let m = 1_300usize;
+    let html_wide = format!(
+        "![ok](/work/ok.png)\n\n<table>\n<tr>{}</tr>\n{}</table>",
+        "<td colspan=64>cell</td>".repeat(m),
+        "<tr></tr>\n".repeat(3 * m)
+    );
+    let doc = Parser::new()
+        .options(MarkdownOptions {
+            math: false,
+            ..options()
+        })
+        .markdown(&html_wide);
+    assert!(
+        matches!(
+            doc.blocks.first(),
+            Some(Block::Paragraph { content })
+                if matches!(content.as_slice(), [Inline::Image(img)] if img.src == "/work/ok.png")
+        ),
+        "image outside oversized HTML table must remain intact"
+    );
+    assert!(doc.plain_text().contains("cell"));
+
+    // 3. Multiple moderately wide tables stay under the per-document table cell budget.
+    let mut many = String::new();
+    let cols = 100usize;
+    let body_rows = 200usize;
+    let one_table = format!(
+        "{}\n{}\n{}\n",
+        "|h".repeat(cols),
+        "|-".repeat(cols),
+        "x\n".repeat(body_rows)
+    );
+    for _ in 0..4 {
+        many.push_str(&one_table);
+    }
+    let doc = Parser::new().markdown(&many);
+    let total_cells: usize = doc
+        .blocks
+        .iter()
+        .map(|b| match b {
+            Block::Table(t) => t.head.len() + t.rows.iter().map(Vec::len).sum::<usize>(),
+            _ => 0,
+        })
+        .sum();
+    assert!(
+        total_cells <= crate::text_view::common::MAX_DOCUMENT_TABLE_CELLS,
+        "document table cell budget exceeded: {total_cells}"
+    );
+}
+
+#[test]
+fn previously_quadratic_html_and_unclosed_shapes_stay_fast() {
+    let repeat_to = |pat: &str, bytes: usize| pat.repeat((bytes / pat.len()).max(1));
+    let parser = Parser::new();
+    for (name, pat) in [
+        ("<b><p>", "<b><p>"),
+        ("<b>", "<b>"),
+        ("<a><b><div>", "<a><b><div>"),
+        ("a <?", "a <?"),
+        ("a <!-- ", "a <!-- "),
+    ] {
+        let input = repeat_to(pat, 32 * 1024);
+        let t0 = std::time::Instant::now();
+        let _ = parser.markdown(&input);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{name} at 32 KiB took too long: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn plain_text_fallback_preserves_paragraphs_and_line_breaks() {
+    let deep_em = format!(
+        "# Title\n\nline one\nline two\n\n{}deep{}",
+        "*".repeat(400),
+        "*".repeat(400)
+    );
+    let doc = Parser::new().markdown(&deep_em);
+    assert!(
+        doc.blocks.len() >= 3,
+        "fallback should keep paragraphs separate instead of collapsing into one: {doc:?}"
+    );
+    let plain = doc.plain_text();
+    assert!(plain.contains("Title"));
+    assert!(plain.contains("line one\nline two"));
+    assert!(plain.contains("deep"));
 }
 
 #[test]

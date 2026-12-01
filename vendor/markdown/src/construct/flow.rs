@@ -255,7 +255,6 @@ pub fn blank_line_after(tokenizer: &mut Tokenizer) -> State {
             tokenizer.exit(Name::BlankLineEnding);
             // Feel free to interrupt.
             tokenizer.interrupt = false;
-            tokenizer.pierce = false;
             State::Next(StateName::FlowStart)
         }
         _ => unreachable!("expected eol/eof"),
@@ -275,7 +274,6 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
             tokenizer.enter(Name::LineEnding);
             tokenizer.consume();
             tokenizer.exit(Name::LineEnding);
-            tokenizer.pierce = false;
             State::Next(StateName::FlowStart)
         }
         _ => unreachable!("expected eol/eof"),

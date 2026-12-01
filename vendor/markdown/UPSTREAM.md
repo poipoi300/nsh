@@ -1,0 +1,28 @@
+# Upstream Provenance (`nsh-markdown`)
+
+- **Upstream crate:** `markdown` `1.0.0` (MIT, `https://github.com/wooorm/markdown-rs`)
+- **Crates.io checksum:** `a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb`
+- **Upstream VCS commit:** `1506572f9b406431402928f3a8b3df0b4ae2d8f5`
+- **Packaging note:** `publish = false` in `Cargo.toml` is intentional for the `poipoi300/nsh` fork (which is consumed via git revision pins rather than crates.io).
+
+## Hardening Patches Against Upstream 1.0.0
+
+1. **`src/construct/document.rs`**:
+   - Clear `child.pierce = false` only in the `else` branch (after `Phase::Eof` flush) so EOF backtracking inside a list item cannot emit a `GfmTableRow` that merges into an outer `GfmTable` (`"a\n-|\n- <"`).
+   - Bound block container nesting at `MAX_CONTAINER_DEPTH = 64` so deeply nested blockquotes/lists cannot overflow the stack before `to_mdast`.
+2. **`src/construct/heading_setext.rs`**:
+   - Rename the scheduled-for-deletion `Paragraph:Enter` (`events[exit + 3].name = Name::Data`) during setext underline merge so a subsequent setext underline cannot splice a heading inside a `Data` node (`"i\n-\n--\ne\n-"`).
+3. **`src/construct/html_text.rs` + `src/tokenizer.rs`**:
+   - Reset `tokenizer.tokenize_state.size = 0` on `State::Nok` in `cdata_open_inside`, matching `html_flow.rs` (`"<![C&#;"`, `"<![CDATA\u{5e3}aaa&;"`).
+   - Memoize EOF-unclosed inline HTML constructs (`<!--`, `<?`, `<![CDATA[`, `<!A`, quoted attributes) via `TokenizeState::html_text_eof_mask` so repeated unclosed delimiters stay linear instead of O(N²).
+   - Clear `Tokenizer::column_start` when unclosed frontmatter fails at EOF (`frontmatter.rs` + `Tokenizer::clear_column_start`) so failed frontmatter backtracking (`"---\n\n- b"`, `"---\na\n- b"`) does not leave stale line-start entries that skip subsequent lines and corrupt `list_item::resolve`.
+4. **`src/construct/partial_whitespace.rs`, `src/construct/gfm_autolink_literal.rs`, `src/construct/partial_data.rs`, `src/subtokenize.rs`**:
+   - Do not rewrite linked `Name::Data` events (`link.is_some()`, which belong to `Content::String` subcontent such as link/image titles and destinations) during `Content::Text` whitespace/data/autolink-literal resolution (`"[x](u (- \n))"`, `"![](a (a@.a\n))"`, `"![](a (\na@.a))"`).
+   - Fix `subtokenize::divide_events` to compute the shifted `next` link index from `child_index` rather than assuming `old_prev + 2`.
+5. **`src/util/edit_map.rs`**:
+   - Replace `EditMap`'s O(N) linear scan per insertion with `alloc::collections::BTreeMap` so large tables and many-edit paragraphs resolve in O(N log N) instead of O(N²).
+6. **`src/to_mdast.rs` + `src/mdast.rs`**:
+   - Convert all `unreachable!()` / `panic!()` / `.unwrap()` / `.expect()` sites in `to_mdast.rs` to return `Result<..., message::Message>`, and bound AST depth at `MAX_TREE_DEPTH = 160`.
+   - Implement iterative `Drop` and `ToString` for `mdast::Node`.
+7. **`src/lib.rs`**:
+   - Crate-level clippy lint allows for upstream code under Rust 1.100 pedantic lints, plus hardening unit tests (`harden_tests`).

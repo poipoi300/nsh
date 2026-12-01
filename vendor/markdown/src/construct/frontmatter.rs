@@ -256,6 +256,7 @@ pub fn content_end(tokenizer: &mut Tokenizer) -> State {
     match tokenizer.current {
         None => {
             tokenizer.tokenize_state.marker = 0;
+            tokenizer.clear_column_start();
             State::Nok
         }
         Some(b'\n') => {

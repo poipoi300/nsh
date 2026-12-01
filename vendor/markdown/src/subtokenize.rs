@@ -217,15 +217,11 @@ pub fn divide_events(
             if sublink_curr.previous.is_some() {
                 let old_prev = old_prev.unwrap();
                 let prev_event = &mut child_events[old_prev];
-                // The `index` in `events` where the current link is,
-                // minus one to get the previous link,
-                // minus 2 events (the enter and exit) for each removed
-                // link.
-                let new_link = if slices.is_empty() {
-                    old_prev + link_index + 2
-                } else {
-                    old_prev + link_index - (slices.len() - 1) * 2
-                };
+                // The `index` in `events` where the current link lands:
+                // `child_index` within the child events, plus `link_index`,
+                // minus 2 events (the enter and exit) for each earlier removed
+                // parent link slice.
+                let new_link = child_index + link_index - (slices.len() * 2);
                 prev_event.link.as_mut().unwrap().next =
                     Some(new_link + acc_before.1 - acc_before.0);
             }

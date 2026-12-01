@@ -210,10 +210,56 @@ mod harden_tests {
             "i\n-\n--\n---\ne\n-",
             "> i\n> -\n> --\n> e\n> -",
             "- i\n  -\n  --\n  e\n  -",
+            // Round 2 security review reproducers:
+            "[x](u (- \n))",
+            "![](a (a@.a\n))",
+            "![](a (\na@.a))",
+            "<![C&#;",
+            "<![CDATA\u{5e3}aaa&;",
+            // Related multi-line title and CDATA/character-reference variants:
+            "[x](u (a  \nb))",
+            "[x](u (a\n b))",
+            "![x](u (me@x.io\n))",
+            "<![CD&#x;",
+            // Regression inputs for container continuation:
+            "a\n> ---",
+            "Summary\n> ---\nquoted",
+            "a\n> -\n> b",
+            "\ta\n-\t\ta\n\t\ta",
+            // EOF-memoized HTML text edge cases that still close validly:
+            "<!-- a <!-->",
+            "<!-- a <!--->",
+            "<? a ??>",
+            "<![CDATA[ a ]]>",
+            // Unclosed frontmatter backtracking before a list item:
+            "---\n\n- b",
+            "---\na\n- b",
+            "+++\na\n- b",
         ];
+        let mut gfm_math = ParseOptions::gfm();
+        gfm_math.constructs.math_text = true;
+        gfm_math.constructs.math_flow = true;
+        let mut gfm_frontmatter = ParseOptions::gfm();
+        gfm_frontmatter.constructs.math_text = true;
+        gfm_frontmatter.constructs.math_flow = true;
+        gfm_frontmatter.constructs.frontmatter = true;
         for case in cases {
             let gfm = to_mdast(case, &ParseOptions::gfm());
             assert!(gfm.is_ok(), "expected GFM parse ok for {:?}: {:?}", case, gfm);
+            let math = to_mdast(case, &gfm_math);
+            assert!(
+                math.is_ok(),
+                "expected GFM+math parse ok for {:?}: {:?}",
+                case,
+                math
+            );
+            let fm = to_mdast(case, &gfm_frontmatter);
+            assert!(
+                fm.is_ok(),
+                "expected GFM+math+frontmatter parse ok for {:?}: {:?}",
+                case,
+                fm
+            );
             let _ = to_mdast(case, &ParseOptions::mdx());
         }
     }

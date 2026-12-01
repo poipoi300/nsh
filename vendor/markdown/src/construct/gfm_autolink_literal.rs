@@ -627,7 +627,11 @@ pub fn resolve(tokenizer: &mut Tokenizer) {
                 links += 1;
             }
         } else {
-            if event.name == Name::Data && links == 0 {
+            if event.name == Name::Data
+                && links == 0
+                && index > 0
+                && tokenizer.events[index - 1].link.is_none()
+            {
                 let slice = Slice::from_position(
                     tokenizer.parse_state.bytes,
                     &Position::from_exit_event(&tokenizer.events, index),

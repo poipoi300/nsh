@@ -19,7 +19,10 @@ use regex::Regex;
 
 use super::{
     Document, Parser,
-    common::{Slugger, apply_patterns},
+    common::{
+        MAX_DOCUMENT_TABLE_CELLS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Slugger, apply_patterns,
+        table_rows_to_paragraph,
+    },
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Image, ImageLength, Inline, ListItem,
         Table, TableCell, inline_text,
@@ -29,8 +32,8 @@ use super::{
 #[cfg(test)]
 mod tests;
 
-/// Elements below this depth are not read: the tree is walked recursively,
-/// and malformed or hostile input may nest without bound.
+/// Elements below this depth flatten to their text iteratively: the structured
+/// tree walk is recursive, and malformed or hostile input may nest without bound.
 const MAX_DEPTH: usize = 64;
 
 /// Columns a cell's `colspan` spans at most.
@@ -237,8 +240,23 @@ pub(crate) fn parse(parser: &Parser, source: &str) -> Document {
 /// HTML fragment `source` read as blocks (flow HTML in Markdown), with
 /// the parser's pattern extensions applied.
 pub(crate) fn blocks(parser: &Parser, source: &str) -> Vec<Block> {
+    let mut table_cells_used = 0;
+    blocks_with_budget(parser, source, &mut table_cells_used)
+}
+
+/// HTML fragment `source` read as blocks, sharing `table_cells_used` with an
+/// enclosing document conversion so multiple HTML tables cannot stack past the
+/// document cell budget.
+pub(crate) fn blocks_with_budget(
+    parser: &Parser,
+    source: &str,
+    table_cells_used: &mut usize,
+) -> Vec<Block> {
     let (_dom, body) = body(parser, source);
-    Reader::new(parser).blocks_of(&body, 0, None)
+    let mut reader = Reader::new(parser, *table_cells_used);
+    let blocks = reader.blocks_of(&body, 0, None);
+    *table_cells_used = reader.table_cells_used;
+    blocks
 }
 
 /// HTML fragment `source` read as inline content (inline HTML in Markdown:
@@ -247,7 +265,7 @@ pub(crate) fn blocks(parser: &Parser, source: &str) -> Vec<Block> {
 /// left to the caller, which applies them to the whole text.
 pub(crate) fn inlines(parser: &Parser, source: &str) -> Vec<Inline> {
     let (_dom, body) = body(parser, source);
-    let mut reader = Reader::new(parser);
+    let mut reader = Reader::new(parser, 0);
     let mut out = Vec::new();
     reader.inline_children(&body, &mut out, 0);
     // A block at the end leaves the line break that would separate it from
@@ -341,6 +359,8 @@ struct Reader<'p> {
     slugger: Slugger,
     /// A task item's checkbox, read as its state rather than as content.
     checkbox: Option<Handle>,
+    /// Padded table cells already materialized in this document.
+    table_cells_used: usize,
 }
 
 /// Blocks being read, and the run of inline content after the last one.
@@ -351,11 +371,12 @@ struct Flow {
 }
 
 impl<'p> Reader<'p> {
-    fn new(parser: &'p Parser) -> Self {
+    fn new(parser: &'p Parser, table_cells_used: usize) -> Self {
         Self {
             parser,
             slugger: Slugger::default(),
             checkbox: None,
+            table_cells_used,
         }
     }
 
@@ -371,6 +392,8 @@ impl<'p> Reader<'p> {
                 }
                 self.block_node(&child, &mut flow, depth + 1);
             }
+        } else {
+            push_fallback_text(&mut flow.run, &children(node), skip);
         }
         self.flush(&mut flow);
         flow.blocks
@@ -506,6 +529,8 @@ impl<'p> Reader<'p> {
                     for child in children(node) {
                         self.block_node(&child, flow, depth + 1);
                     }
+                } else {
+                    push_fallback_text(&mut flow.run, &children(node), None);
                 }
                 self.flush(flow);
             }
@@ -535,6 +560,8 @@ impl<'p> Reader<'p> {
                 items.push(ListItem { checked, children });
             } else if depth < MAX_DEPTH {
                 self.block_node(&child, &mut stray, depth + 1);
+            } else {
+                push_fallback_text(&mut stray.run, std::slice::from_ref(&child), None);
             }
         }
         self.flush(&mut stray);
@@ -554,6 +581,9 @@ impl<'p> Reader<'p> {
 
     fn table(&mut self, node: &Handle, flow: &mut Flow, depth: usize) {
         if depth >= MAX_DEPTH {
+            self.flush(flow);
+            push_fallback_text(&mut flow.run, std::slice::from_ref(node), None);
+            self.flush(flow);
             return;
         }
         let mut rows = Vec::new();
@@ -591,49 +621,77 @@ impl<'p> Reader<'p> {
         }
         rows.extend(foot);
         let mut rows = rows.into_iter().map(|row| self.row(&row, depth + 1));
-        let Some((head, head_align)) = rows.next() else {
+        let Some((head, head_align, head_width)) = rows.next() else {
             return;
         };
         let rows: Vec<_> = rows.collect();
         // Columns by the cells' spans, not their count.
-        let width = |row: &[TableCell]| row.iter().map(TableCell::span).sum::<usize>();
         let columns = rows
             .iter()
-            .map(|(r, _)| width(r))
-            .chain([width(&head)])
+            .map(|(_, _, w)| *w)
+            .chain([head_width])
             .max()
             .unwrap_or(0);
         if columns == 0 {
             return;
         }
+        let remaining = MAX_DOCUMENT_TABLE_CELLS
+            .saturating_sub(self.table_cells_used)
+            .min(MAX_TABLE_CELLS);
+        if columns > MAX_TABLE_COLUMNS || columns > remaining {
+            if let Some(block) = table_rows_to_paragraph(
+                std::iter::once(head.as_slice()).chain(rows.iter().map(|(r, _, _)| r.as_slice())),
+            ) {
+                self.push_block(flow, block);
+            }
+            return;
+        }
+        let max_body_rows = (remaining / columns).saturating_sub(1);
         // A column aligns as its header cell says, else as its first row's.
         let mut align: Vec<ColumnAlign> = (0..columns)
             .map(|i| head_align.get(i).copied().unwrap_or_default())
             .collect();
-        if let Some((_, first)) = rows.first() {
+        if let Some((_, first, _)) = rows.first() {
             for (a, b) in align.iter_mut().zip(first) {
                 if *a == ColumnAlign::None {
                     *a = *b;
                 }
             }
         }
-        let pad = |mut row: Vec<TableCell>| {
-            let missing = columns.saturating_sub(width(&row));
+        let pad = |mut row: Vec<TableCell>, row_width: usize| {
+            let missing = columns.saturating_sub(row_width);
             row.extend(std::iter::repeat_with(TableCell::default).take(missing));
             row
         };
+        let mut body_rows = Vec::with_capacity(rows.len().min(max_body_rows));
+        let mut overflow = Vec::new();
+        for (idx, (row, _, row_width)) in rows.into_iter().enumerate() {
+            if idx < max_body_rows {
+                body_rows.push(pad(row, row_width));
+            } else {
+                overflow.push(row);
+            }
+        }
+        self.table_cells_used = self
+            .table_cells_used
+            .saturating_add(columns.saturating_mul(1 + body_rows.len()));
         let table = Table {
             align,
-            head: pad(head),
-            rows: rows.into_iter().map(|(row, _)| pad(row)).collect(),
+            head: pad(head, head_width),
+            rows: body_rows,
         };
         self.push_block(flow, Block::Table(table));
+        if let Some(block) = table_rows_to_paragraph(overflow.iter().map(Vec::as_slice)) {
+            self.push_block(flow, block);
+        }
     }
 
-    /// The cells of row `node`, and their alignments.
-    fn row(&mut self, node: &Handle, depth: usize) -> (Vec<TableCell>, Vec<ColumnAlign>) {
+    /// The cells of row `node`, their alignments (capped at `MAX_TABLE_COLUMNS`),
+    /// and the total spanned column width.
+    fn row(&mut self, node: &Handle, depth: usize) -> (Vec<TableCell>, Vec<ColumnAlign>, usize) {
         let mut cells = Vec::new();
         let mut align = Vec::new();
+        let mut width = 0usize;
         for cell in children(node) {
             if !matches!(element_name(&cell), Some("th" | "td")) {
                 continue;
@@ -646,10 +704,14 @@ impl<'p> Reader<'p> {
             let mut c = TableCell::new(self.inline_content(&cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
             cells.push(c);
-            // Each column it spans takes its alignment.
-            align.extend(std::iter::repeat_n(a, span));
+            width = width.saturating_add(span);
+            // Each column it spans takes its alignment (bounded so wide hostile rows don't blow up).
+            if align.len() < MAX_TABLE_COLUMNS {
+                let take = span.min(MAX_TABLE_COLUMNS - align.len());
+                align.extend(std::iter::repeat_n(a, take));
+            }
         }
-        (cells, align)
+        (cells, align, width)
     }
 
     // --- Inline content ---------------------------------------------------
@@ -663,6 +725,7 @@ impl<'p> Reader<'p> {
 
     fn inline_children(&mut self, node: &Handle, out: &mut Vec<Inline>, depth: usize) {
         if depth >= MAX_DEPTH {
+            push_fallback_text(out, &children(node), None);
             return;
         }
         for child in children(node) {
@@ -1107,25 +1170,76 @@ fn contains_block(node: &Handle, depth: usize) -> bool {
         })
 }
 
-/// The text of `node` and its descendants, `<br>` as a line break.
+/// The text of `node` and its descendants, `<br>` as a line break, walked
+/// iteratively so deep nesting never overflows the stack or drops content.
 fn text_content(node: &Handle) -> String {
-    fn walk(node: &Handle, out: &mut String, depth: usize) {
-        if depth >= MAX_DEPTH {
-            return;
-        }
-        for child in node.children.borrow().iter() {
-            match &child.data {
-                NodeData::Text { contents } => out.push_str(&contents.borrow()),
-                NodeData::Element { name, .. } if &*name.local == "br" => out.push('\n'),
-                NodeData::Element { name, .. } if DROPPED.contains(&&*name.local) => {}
-                NodeData::Element { .. } => walk(child, out, depth + 1),
-                _ => {}
+    let mut out = String::new();
+    let mut stack: Vec<Handle> = node.children.borrow().iter().rev().cloned().collect();
+    while let Some(child) = stack.pop() {
+        match &child.data {
+            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Element { name, .. } if &*name.local == "br" => out.push('\n'),
+            NodeData::Element { name, .. } if DROPPED.contains(&&*name.local) => {}
+            NodeData::Element { .. } => {
+                stack.extend(child.children.borrow().iter().rev().cloned());
             }
+            _ => {}
         }
     }
-    let mut out = String::new();
-    walk(node, &mut out, 0);
     out
+}
+
+/// Flatten deeply nested HTML subtrees to readable inline text iteratively,
+/// preserving visible text instead of dropping it past `MAX_DEPTH`.
+fn push_fallback_text(out: &mut Vec<Inline>, roots: &[Handle], skip: Option<&Handle>) {
+    enum Step {
+        Node(Handle),
+        BlockEnd,
+    }
+    let mut stack: Vec<Step> = Vec::with_capacity(roots.len());
+    for root in roots.iter().rev() {
+        if skip.is_some_and(|s| Rc::ptr_eq(s, root)) {
+            continue;
+        }
+        stack.push(Step::Node(root.clone()));
+    }
+    let mut text = String::new();
+    let push_sep = |buf: &mut String| {
+        if !buf.is_empty() && !buf.ends_with(char::is_whitespace) {
+            buf.push(' ');
+        }
+    };
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::BlockEnd => push_sep(&mut text),
+            Step::Node(child) => match &child.data {
+                NodeData::Text { contents } => text.push_str(&contents.borrow()),
+                NodeData::Element { name, .. } => {
+                    let local = &*name.local;
+                    if is_hidden(&child) || DROPPED.contains(&local) {
+                        continue;
+                    }
+                    if local == "br" {
+                        if !text.is_empty() {
+                            push_text(out, &mem::take(&mut text));
+                        }
+                        out.push(Inline::Break);
+                        continue;
+                    }
+                    if BLOCKS.contains(&local) {
+                        push_sep(&mut text);
+                        stack.push(Step::BlockEnd);
+                    }
+                    let kids = child.children.borrow();
+                    stack.extend(kids.iter().rev().cloned().map(Step::Node));
+                }
+                _ => {}
+            },
+        }
+    }
+    if !text.is_empty() {
+        push_text(out, &text);
+    }
 }
 
 /// `<pre>` `node` as a code block: its text as written, its language from
