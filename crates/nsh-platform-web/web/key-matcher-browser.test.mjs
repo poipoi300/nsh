@@ -66,7 +66,12 @@ function exercise(Player) {
   check("Arabic Ctrl+ر", "ر", "KeyV", {}, "v");
   check("Arabic Ctrl+Shift+V", "{", "KeyV", { shiftKey: true }, "v");
   check("Arabic Ctrl+Shift+Z", "~", "KeyZ", { shiftKey: true }, "z");
-  check("AZERTY Ctrl+a", "a", "KeyQ", {}, "a");
+  // Named keys say nothing of the layout's script.
+  check("Ctrl+Dead", "Dead", "KeyA", {}, "a", true);
+  check("Ctrl+Unidentified", "Unidentified", "KeyQ", {}, "q");
+  check("Arabic Ctrl+Shift+V after named keys", "{", "KeyV", { shiftKey: true }, "v");
+  // A shifted Latin letter is fresh evidence of a Latin layout.
+  check("AZERTY Ctrl+Shift+A", "A", "KeyQ", { shiftKey: true }, "a");
   check("AZERTY Ctrl+Shift+?", "?", "KeyM", { shiftKey: true }, "m", true);
   const apple = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const altGraph = { altKey: true, modifierAltGraph: true };

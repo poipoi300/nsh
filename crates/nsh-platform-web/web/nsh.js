@@ -549,7 +549,7 @@ function regional(locale) {
  * without those modifiers. For letter keys, a reported key falls back to
  * its physical letter only when the character belongs to a non-Latin script,
  * or when Shift is held on a layout whose letter keys type such a script
- * (shifted Arabic V reports `{`).
+ * (shifted Arabic V reports `{`) or whose script is not known yet.
  */
 function keyCode(e) {
   // Some IME and webview key events carry no `key`; fall back to `code`.
@@ -569,7 +569,7 @@ function keyCode(e) {
     // and accented Latin letters keep their own meaning.
     const altGraph = !APPLE && e.getModifierState?.("AltGraph");
     const optionChar = e.altKey && !altGraph;
-    const shiftedNonLatin = e.shiftKey && LAYOUT.nonLatin;
+    const shiftedNonLatin = e.shiftKey && LAYOUT.nonLatin !== false;
     return unmapped || (!altGraph && (optionChar || shiftedNonLatin || nonLatinLetter(k)))
       ? c.charCodeAt(3) + 32 : -1;
   }
@@ -578,16 +578,21 @@ function keyCode(e) {
 }
 
 /**
- * Whether the keyboard layout types a non-Latin script on its letter keys,
- * as last seen from an unshifted letter key (or, before any, from the
- * browser's layout map). Shifted keys on such layouts may report ASCII
- * symbols, which say nothing of the layout on their own.
+ * Whether the keyboard layout types a non-Latin script on its letter keys
+ * (`null`: not known yet), as last seen from a letter key (or, before any,
+ * from the browser's layout map). Shifted keys on such layouts may report
+ * ASCII symbols, which say nothing of the layout on their own. Unknown keeps
+ * the physical letter, as NSH always did; after a layout switch the first
+ * shifted symbol chord may still follow the old layout until a letter is
+ * typed, since browsers tell no layout change.
  */
-const LAYOUT = { nonLatin: false, seen: false };
+const LAYOUT = { nonLatin: null, seen: false };
 
-/** Learns the layout's script from a letter key without Shift, Alt or AltGr. */
+/** Learns the layout's script from a letter key typed without Alt or AltGr. */
 function noteLayout(e, k) {
-  if (e.shiftKey || e.altKey || !/^Key[A-Z]$/.test(e.code ?? "") || !/^\p{L}/u.test(k)) return;
+  // One letter with its marks: named keys (`Dead`, `Unidentified`) and
+  // symbols say nothing of the script.
+  if (e.altKey || !/^Key[A-Z]$/.test(e.code ?? "") || !/^\p{L}\p{M}*$/u.test(k)) return;
   if (!APPLE && e.getModifierState?.("AltGraph")) return;
   LAYOUT.nonLatin = nonLatinLetter(k);
   LAYOUT.seen = true;
@@ -597,8 +602,9 @@ function noteLayout(e, k) {
 // script of the active layout; a later key event is fresher and wins.
 try {
   navigator.keyboard?.getLayoutMap?.().then((map) => {
-    if (LAYOUT.seen) return;
-    LAYOUT.nonLatin = [...map].some(([code, key]) => /^Key[A-Z]$/.test(code) && nonLatinLetter(key));
+    const letters = [...map].filter(([code]) => /^Key[A-Z]$/.test(code));
+    if (LAYOUT.seen || letters.length === 0) return;
+    LAYOUT.nonLatin = letters.some(([, key]) => nonLatinLetter(key));
   }, () => {});
 } catch {
   // No layout map outside a top-level secure context: wait for a key.
@@ -613,8 +619,8 @@ function nonLatinLetter(key) {
 function plainTextPasteKey(e) {
   if (!e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.getModifierState("AltGraph")) return false;
   if (APPLE ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return false;
-  if (/^[a-z]$/i.test(e.key)) return e.key.toLowerCase() === "v";
-  return e.code === "KeyV" && (LAYOUT.nonLatin || nonLatinLetter(e.key));
+  if (/^[!-~]$/.test(e.key)) return e.key.toLowerCase() === "v";
+  return e.code === "KeyV" && nonLatinLetter(e.key);
 }
 
 const encoder = new TextEncoder();
