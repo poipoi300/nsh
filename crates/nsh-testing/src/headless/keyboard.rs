@@ -219,6 +219,18 @@ impl Headless {
                     }
                     break 'defaults;
                 }
+                // Then, with Control, Alt or Command held, which put the app's
+                // shortcuts first, the control too: Ctrl+Return opens a link
+                // in the default browser. The press carries no modifiers;
+                // the control reads what is held.
+                if let Some(view) = control
+                    && nsh_core::input::activates_focused_control(stroke.key, stroke.modifiers)
+                {
+                    for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
+                        self.send(view, kind, EventPayload::None);
+                    }
+                    break 'defaults;
+                }
                 let plain = !(m.ctrl || m.alt || m.cmd);
                 // The key goes to the focused window: Escape closes one of
                 // the app's own that says so (`closeOnEscape`), natively.

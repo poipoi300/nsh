@@ -506,12 +506,13 @@ pub(crate) fn is_control(surface: &Surface, focus: &gtk::Widget) -> bool {
 }
 
 /// Return and Space press the focused stop `view` when it takes presses
-/// ([`core_input::presses_focused_control`]), once the app's bindings of
-/// the focus passed on them. A stop that takes no presses (a `focusable`
-/// chart) hears them through the shortcuts only. True when it was
-/// pressed.
+/// ([`core_input::activates_focused_control`]), once the app's bindings
+/// passed on them: those of the focus for the plain keys
+/// ([`core_input::presses_focused_control`]), all of them with Control,
+/// Alt or Command held. A stop that takes no presses (a `focusable` chart)
+/// hears them through the shortcuts only. True when it was pressed.
 fn presses(surface: &Surface, view: &NshView, key: Key, held: nsh_core::keymap::Modifiers) -> bool {
-    if !core_input::presses_focused_control(key, held)
+    if !core_input::activates_focused_control(key, held)
         || !view.state().events.contains(EventKind::Press)
     {
         return false;
@@ -711,6 +712,61 @@ mod tests {
             window.child_focus(gtk::DirectionType::TabForward);
             assert!(plain.is_focus());
             assert!(wait_until(|| !TABBING.get()));
+            window.destroy();
+        });
+    }
+
+    #[test]
+    fn modified_return_and_space_press_a_stop_that_takes_presses() {
+        run(|| {
+            let surface = surface();
+            views(&surface);
+            let window = show(&surface);
+            let (stop, plain) = (view(&surface, 2), view(&surface, 3));
+            assert!(wait_until(|| stop.is_mapped()));
+            let pressed = |window: &gtk::Window, key: gdk::Key, held: gdk::ModifierType| {
+                press(
+                    &surface,
+                    Some(window.upcast_ref()),
+                    None,
+                    key,
+                    keycode(key),
+                    held,
+                    0,
+                )
+            };
+            // A stop that takes presses: Return and Space press it plain
+            // and, once no binding took the key, with Control, Alt or
+            // Command (Super) held.
+            focus(&stop);
+            assert!(stop.is_focus());
+            for held in [
+                gdk::ModifierType::empty(),
+                gdk::ModifierType::SHIFT_MASK,
+                gdk::ModifierType::CONTROL_MASK,
+                gdk::ModifierType::ALT_MASK,
+                gdk::ModifierType::SUPER_MASK,
+                gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
+            ] {
+                for key in [gdk::Key::Return, gdk::Key::space] {
+                    assert!(pressed(&window, key, held), "{key:?} with {held:?}");
+                }
+            }
+            // No other key does.
+            assert!(!pressed(
+                &window,
+                gdk::Key::a,
+                gdk::ModifierType::CONTROL_MASK
+            ));
+            // A stop that takes no presses hears them through shortcuts only.
+            props(&surface, 3, |props| props.focusable = Some(true));
+            focus(&plain);
+            assert!(plain.is_focus());
+            assert!(!pressed(
+                &window,
+                gdk::Key::Return,
+                gdk::ModifierType::CONTROL_MASK
+            ));
             window.destroy();
         });
     }

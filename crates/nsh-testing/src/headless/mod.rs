@@ -3862,6 +3862,78 @@ mod tests {
         }
     }
 
+    /// A button and an input, with only Mod+Return bound (outside text fields).
+    #[component]
+    fn ModifiedPresses() -> impl IntoElement {
+        let presses = signal(0_u32);
+        let sends = signal(0_u32);
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: nsh_core::keymap::When::NotEditing,
+                ..Default::default()
+            },
+            move |_| sends.update(|s| *s += 1),
+        );
+        view()
+            .flex_1()
+            .child(input().test_id("note"))
+            .child(
+                view()
+                    .test_id("go")
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Go")),
+            )
+            .child(text(move || {
+                format!("Presses {} sends {}", presses.get(), sends.get())
+            }))
+    }
+
+    #[test]
+    fn modified_return_and_space_press_the_control_no_shortcut_took() {
+        for os in [Os::MacOs, Os::Web, Os::Linux] {
+            let mut config = EngineConfig::new(Root::of::<ModifiedPresses>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // Tab past the input to the button.
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("enter").unwrap();
+            app.wait_for("Presses 1 sends 0")
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            // Control, Alt, Command (Ctrl+Return opens a link in the default
+            // browser; Mod is Command on macOS and Control elsewhere, and
+            // bound) and Shift: no shortcut has them, so the control hears
+            // the press.
+            let held: &[&str] = if os == Os::MacOs {
+                &["ctrl", "alt"]
+            } else {
+                &["alt", "cmd"]
+            };
+            let mut presses = 1;
+            for modifier in held.iter().copied().chain(["shift"]) {
+                for key in ["enter", "space"] {
+                    presses += 1;
+                    app.press_key(&format!("{modifier}+{key}")).unwrap();
+                    app.wait_for(&format!("Presses {presses} sends 0"))
+                        .unwrap_or_else(|e| panic!("{os:?} {modifier}+{key}: {e}"));
+                }
+            }
+            // The app's shortcut keeps its key.
+            app.press_key("mod+enter").unwrap();
+            app.wait_for(&format!("Presses {presses} sends 1")).unwrap();
+            // In the text field neither is a press.
+            app.press_key("shift+tab").unwrap();
+            app.press_key("shift+tab").unwrap();
+            app.type_text("id:note", "Hi").unwrap();
+            app.press_key("alt+space").unwrap();
+            app.press_key("alt+enter").unwrap();
+            app.wait_for(&format!("Presses {presses} sends 1")).unwrap();
+        }
+    }
+
     /// A list of 200 rows of its own, each a button showing its row.
     #[component]
     fn LongList() -> impl IntoElement {

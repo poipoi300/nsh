@@ -979,21 +979,36 @@ pub fn opens_context_menu(
 }
 
 /// Whether a key down presses the control with the keyboard focus (a view
-/// that takes presses, not a text input): Return / Enter or Space with
-/// neither Control, Alt nor Command / Super held (Shift may be). Such a
-/// key goes to that control before the app's shortcuts and the menus'
-/// key equivalents see it, so a binding of the same key elsewhere (a
-/// dialog's Enter for its main action) cannot act instead of the control
-/// the user moved the focus to.
+/// that takes presses, not a text input) before the app's shortcuts see it:
+/// Return / Enter or Space with neither Control, Alt nor Command / Super
+/// held (Shift may be). Such a key goes to that control before the app's
+/// shortcuts and the menus' key equivalents see it, so a binding of the
+/// same key elsewhere (a dialog's Enter for its main action) cannot act
+/// instead of the control the user moved the focus to. With one of those
+/// held, the app's shortcuts (a composer's Ctrl+Return) keep the key, and
+/// the control is pressed only when none takes it
+/// ([`activates_focused_control`]).
 pub fn presses_focused_control(
     key: crate::keymap::Key,
     modifiers: crate::keymap::Modifiers,
 ) -> bool {
-    !(modifiers.ctrl || modifiers.alt || modifiers.cmd)
-        && matches!(
-            key,
-            crate::keymap::Key::Enter | crate::keymap::Key::Char(' ')
-        )
+    !(modifiers.ctrl || modifiers.alt || modifiers.cmd) && activates_focused_control(key, modifiers)
+}
+
+/// Whether a key down that no shortcut, menu key equivalent or capture rule
+/// took activates the control with the keyboard focus: Return / Enter or
+/// Space, with any modifiers (Ctrl+Return on a link opens it in a new
+/// place, as in a browser). The control hears the same press as for the
+/// plain key; what it does with the held modifiers is its own (a link
+/// reads them from the keyboard state).
+pub fn activates_focused_control(
+    key: crate::keymap::Key,
+    _modifiers: crate::keymap::Modifiers,
+) -> bool {
+    matches!(
+        key,
+        crate::keymap::Key::Enter | crate::keymap::Key::Char(' ')
+    )
 }
 
 /// Where a context menu asked for without a pointer (the keyboard, an
@@ -1448,6 +1463,42 @@ mod tests {
         assert!(!opens_context_menu(false, Some(Key::F(10)), ctrl_shift));
         assert!(!opens_context_menu(true, None, ctrl_shift));
         assert!(!opens_context_menu(false, Some(Key::F(9)), shift));
+    }
+
+    #[test]
+    fn modified_return_and_space_activate_a_control_no_shortcut_took() {
+        use crate::keymap::{Key, Modifiers};
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..none
+        };
+        for key in [Key::Enter, Key::Char(' ')] {
+            // Plain (Shift may be held): before the shortcuts, and activates.
+            assert!(presses_focused_control(key, none));
+            assert!(presses_focused_control(key, shift));
+            assert!(activates_focused_control(key, none));
+            assert!(activates_focused_control(key, shift));
+            // Control, Alt or Command: the shortcuts first, then the control.
+            for held in [
+                Modifiers { ctrl: true, ..none },
+                Modifiers { alt: true, ..none },
+                Modifiers { cmd: true, ..none },
+                Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..none
+                },
+            ] {
+                assert!(!presses_focused_control(key, held), "{key:?} {held:?}");
+                assert!(activates_focused_control(key, held), "{key:?} {held:?}");
+            }
+        }
+        // No other key activates a control.
+        for key in [Key::Char('a'), Key::Tab, Key::Escape, Key::Backspace] {
+            assert!(!activates_focused_control(key, none));
+            assert!(!presses_focused_control(key, none));
+        }
     }
 
     #[test]

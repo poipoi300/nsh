@@ -888,6 +888,51 @@ test("Return and Space press the focused control unless the focus binds them", (
   assert.deepEqual(fired, [7, 7, 7, 7, 9]);
 });
 
+test("Return and Space with Control, Alt or Command press the control no shortcut took", () => {
+  const { player } = fakePlayer();
+  // The app binds Mod+Return only (binding 7): every other key of the
+  // modified ones is no shortcut's, as the native match answers.
+  player.wasm.nsh_key = (code, mods) => (code === keyCode({ key: "Enter" }) && mods === 9 ? 7 : -1);
+  const fired = [];
+  player.call = (f) => f({ nsh_key_command: (id) => fired.push(id) });
+  player.modifiersChanged = () => {};
+  player.takesKeys = () => true;
+  player.selectionKey = () => false;
+  player.scrollKey = () => false;
+  player.back = () => false;
+  player.ancestors = () => [];
+  const pressed = [];
+  player.pressIn = (p) => pressed.push(p.press);
+  player.pressOut = () => {};
+  player.root = { contains: () => true };
+  const key = (focus, e) => {
+    globalThis.document = { activeElement: focus };
+    let prevented = false;
+    player.keyDown({ composedPath: () => [], preventDefault: () => (prevented = true), stopPropagation() {}, ...e });
+    if (e.key === " ") player.keyUp({ key: " " });
+    delete globalThis.document;
+    return prevented;
+  };
+  const button = focusView(true, {});
+  const chart = focusView(false, { focusable: true });
+  // Ctrl+Return on a link opens it in the default browser: the press is delivered.
+  assert.equal(key(button, { key: "Enter", ctrlKey: true }), true);
+  assert.equal(key(button, { key: "Enter", altKey: true }), true);
+  assert.equal(key(button, { key: "Enter", metaKey: true }), true);
+  assert.equal(key(button, { key: " ", ctrlKey: true }), true);
+  assert.equal(key(button, { key: " ", altKey: true, shiftKey: true }), true);
+  assert.deepEqual(pressed, [button, button, button, button, button]);
+  assert.deepEqual(fired, []);
+  // The app's shortcut keeps its key (Ctrl+Alt: mods 3 is not Mod+Return's 9).
+  key(button, { key: "Enter", ctrlKey: true, metaKey: true });
+  assert.deepEqual(pressed.length, 5);
+  assert.deepEqual(fired, [7]);
+  // A stop that takes no presses, and no control at all, press nothing.
+  assert.equal(key(chart, { key: "Enter", ctrlKey: true }), false);
+  assert.equal(key(null, { key: "Enter", ctrlKey: true }), false);
+  assert.equal(pressed.length, 5);
+});
+
 test("a key a field's own handler took is not the page's shortcut as well", () => {
   const { player } = fakePlayer();
   // The app binds Return and Escape everywhere but text fields (binding 7),

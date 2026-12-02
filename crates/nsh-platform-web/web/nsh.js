@@ -8855,10 +8855,11 @@ class Player {
       e.stopPropagation();
       return;
     }
-    // Then they press the control (`nsh_core::input::presses_focused_control`):
+    // Then they press the control (`nsh_core::input::activates_focused_control`):
     // a binding of Return elsewhere does not act instead of the control the
-    // focus was moved to.
-    if (control && plain && (e.key === "Enter" || e.key === " ")) {
+    // focus was moved to, and with Control, Alt or Command held the app's
+    // shortcuts above had the key first.
+    if (control && (e.key === "Enter" || e.key === " ")) {
       e.preventDefault();
       e.stopPropagation();
       if (e.repeat) return;
