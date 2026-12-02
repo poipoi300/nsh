@@ -309,6 +309,8 @@ struct PropAttr {
     lazy: bool,
     /// A `JsObject`'s `Option` field left out of the object when `None`.
     skip_none: bool,
+    /// A component prop set by Rust views only.
+    rust_only: bool,
 }
 
 fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
@@ -334,12 +336,15 @@ fn prop_attr(attrs: &[Attribute]) -> syn::Result<PropAttr> {
             } else if meta.path.is_ident("lazy") {
                 out.lazy = true;
                 Ok(())
+            } else if meta.path.is_ident("rust_only") {
+                out.rust_only = true;
+                Ok(())
             } else if meta.path.is_ident("skip_none") {
                 out.skip_none = true;
                 Ok(())
             } else {
                 Err(meta.error(
-                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy` or `skip_none`",
+                    "expected `default`, `default = …`, `rename = \"…\"`, `alias = \"…\"`, `lazy`, `rust_only` or `skip_none`",
                 ))
             }
         })?;
@@ -678,6 +683,15 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
             initial.push(quote!(#ident: #ui::Prop::new(#init)));
         } else {
             initial.push(quote!(#ident: #init));
+        }
+        if attr.rust_only {
+            if !matches!(kind, Kind::Value) {
+                return Err(syn::Error::new(
+                    field.span(),
+                    "`rust_only` requires a value prop",
+                ));
+            }
+            continue;
         }
         match kind {
             Kind::Value => {

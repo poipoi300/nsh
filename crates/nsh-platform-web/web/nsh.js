@@ -3029,10 +3029,11 @@ class Player {
     el.style.setProperty(prop, value);
   }
 
-  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links]) {
+  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, revision]) {
     const el = this.view(id);
     if (!el) return;
     setTextColor(el, color ?? null);
+    el._selectionRevision = revision;
     if (!this.updateRuns(el, cx, cy, runs, styles, backgrounds, links)) this.replaceRuns(el, cx, cy, runs, styles, backgrounds, links);
     el.classList.toggle("nsh-selectable", !!selectable);
     el.classList.toggle("nsh-autoselect", selectable == null);
@@ -3066,7 +3067,7 @@ class Player {
       // Only a span holding one text node, as `fillRun` leaves plain text.
       if (parts || !text || !node || node.nodeType !== 3 || node.nextSibling) return false;
     }
-    runs.forEach(([x, y, text, style, start, , after], i) => {
+    runs.forEach(([x, y, text, style, start, , after, ellipsis], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
       const className = name ? `nsh-run ${name}` : "nsh-run";
@@ -3076,6 +3077,7 @@ class Player {
       if (span.style.top !== top) span.style.top = top;
       if (span.firstChild.data !== text) span.firstChild.data = text;
       span._start = start;
+      span._ellipsis = ellipsis;
       if (after) span._after = after;
       else delete span._after;
     });
@@ -3111,7 +3113,7 @@ class Player {
     }
     // Nested texts that take presses: `[node, events]`, which runs name.
     const spans = (links ?? []).map(([node, events]) => ({ node, events: new Set(events) }));
-    for (const [x, y, text, style, start, parts, after] of runs) {
+    for (const [x, y, text, style, start, parts, after, ellipsis] of runs) {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
       span.className = name ? `nsh-run ${name}` : "nsh-run";
@@ -3119,6 +3121,7 @@ class Player {
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
       span._start = start;
+      span._ellipsis = ellipsis;
       // The line's break, for copying (`copy`).
       if (after) span._after = after;
       if (el._animation.color) span.style.color = el._animation.color;
@@ -9016,6 +9019,22 @@ class Player {
     return (this.selectedText(area, before) ?? "").length;
   }
 
+  /** The exact mounted run ranges intersected by the browser selection. */
+  selectionRuns(area, range) {
+    let result = "";
+    for (const run of area.querySelectorAll(".nsh-run")) {
+      if (!range.intersectsNode(run) || !this.selectableText(run)) continue;
+      const el = run.parentNode;
+      const length = run.textContent.length;
+      const from = run.contains(range.startContainer) ? runOffset(run, range.startContainer, range.startOffset) : 0;
+      const to = run.contains(range.endContainer) ? runOffset(run, range.endContainer, range.endOffset) : length;
+      if (from >= to) continue;
+      if (run._start == null || el._selectionRevision == null || (run._ellipsis && to === length)) return "";
+      result += `${el._id}@${el._selectionRevision}:${run._start + from}-${run._start + to};`;
+    }
+    return result;
+  }
+
   /** The document's selection changed: the selectable view it is in (the
    * outermost) hears its text (`onSelectionChange`), and one it left hears
    * "" (nothing selected), each only when its text changed. */
@@ -9031,14 +9050,17 @@ class Player {
         this.event(last._id, "onSelectionChange", { text: "", start: 0 });
       }
       last._selectedText = "";
+      last._selectionRuns = "";
     }
     if (!area) return;
     this._selectedArea = area;
     if (!area._events?.has("onSelectionChange")) return;
     const text = this.selectedText(area) ?? "";
-    if (text === (area._selectedText ?? "")) return;
+    const selectionRuns = text && sel?.rangeCount ? this.selectionRuns(area, sel.getRangeAt(0)) : "";
+    if (text === (area._selectedText ?? "") && selectionRuns === (area._selectionRuns ?? "")) return;
     area._selectedText = text;
-    this.event(area._id, "onSelectionChange", { text, start: text ? this.selectionStart(area) : 0 });
+    area._selectionRuns = selectionRuns;
+    this.event(area._id, "onSelectionChange", { text, start: text ? this.selectionStart(area) : 0, selectionRuns });
   }
 
   /** Select all and Escape in selectable text with a selection: within it. */

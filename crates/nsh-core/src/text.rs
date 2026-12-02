@@ -350,6 +350,12 @@ pub struct AttributedText {
     /// Nested `<Text>` spans with a `testID` (they may nest). Platforms
     /// draw nothing from them. Tests name a span by its id.
     pub test_ids: Vec<SpanTestId>,
+    /// Source coordinates of tagged spans, in UTF-16 mounted offsets.
+    #[doc(hidden)]
+    pub source_spans: Vec<SourceTextSpan>,
+    /// The revision of the mounted text in a selection event.
+    #[doc(hidden)]
+    pub selection_revision: u32,
     /// `writingDirection`: right to left (`Some(true)`), left to right, or
     /// from the content (`None`).
     pub writing_direction: Option<bool>,
@@ -369,6 +375,15 @@ pub struct AttributedText {
     /// size. Their optional alignment is passed separately to
     /// `TextEngine::prepare_aligned`; `prepare` places them on the baseline.
     pub attachments: Vec<TextAttachment>,
+}
+
+/// The mounted and source coordinates of one tagged span.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceTextSpan {
+    pub range: Range<u32>,
+    byte: usize,
+    pub source: crate::selection::TextSource,
 }
 
 /// A view or image inside a text block (see
@@ -636,6 +651,175 @@ impl AttributedText {
         out
     }
 
+    pub(crate) fn tag_source(
+        &mut self,
+        byte: usize,
+        start: u32,
+        node: NodeId,
+        tag: &crate::selection::TextSourceTag,
+    ) {
+        let mounted = &self.text[byte..];
+        if tag
+            .mounted
+            .as_deref()
+            .is_some_and(|expected| expected != mounted)
+            || mounted.is_empty()
+        {
+            return;
+        }
+        if self
+            .source_spans
+            .last()
+            .is_some_and(|span| span.range.end > start)
+        {
+            return;
+        }
+        let mut decoration = tag.source;
+        decoration.offset = None;
+        if tag.source.offset.is_none() {
+            self.source_spans.push(SourceTextSpan {
+                range: start..start + utf16_len(mounted),
+                byte,
+                source: decoration,
+            });
+            return;
+        }
+        let Some(prefix) = mounted.get(..tag.mapped.start) else {
+            return;
+        };
+        let Some(mapped) = mounted.get(tag.mapped.clone()) else {
+            return;
+        };
+        if mapped.contains(ATTACHMENT_CHAR) {
+            return;
+        }
+        let offset = start + utf16_len(prefix);
+        let end = offset + utf16_len(mapped);
+        self.source_spans.extend(
+            [
+                SourceTextSpan {
+                    range: start..offset,
+                    byte,
+                    source: decoration,
+                },
+                SourceTextSpan {
+                    range: offset..end,
+                    byte: byte + tag.mapped.start,
+                    source: tag.source,
+                },
+                SourceTextSpan {
+                    range: end..start + utf16_len(mounted),
+                    byte: byte + tag.mapped.end,
+                    source: decoration,
+                },
+            ]
+            .into_iter()
+            .filter(|span| !span.range.is_empty()),
+        );
+        if let Some((range, color)) = &tag.highlight
+            && let (Some(before), Some(marked)) =
+                (mapped.get(..range.start), mapped.get(range.clone()))
+        {
+            let start = offset + utf16_len(before);
+            let end = start + utf16_len(marked);
+            self.paint_source(
+                start..end,
+                TextBackground {
+                    color: *color,
+                    radius: Points::ZERO,
+                    node,
+                },
+            );
+        }
+    }
+
+    fn paint_source(&mut self, range: Range<u32>, background: TextBackground) {
+        let first = self.spans.partition_point(|span| span.end <= range.start);
+        let end = first + self.spans[first..].partition_point(|span| span.start < range.end);
+        let spans = self.spans[first..end]
+            .iter()
+            .copied()
+            .flat_map(|span| {
+                let start = span.start.max(range.start);
+                let end = span.end.min(range.end);
+                [
+                    (span.start < start).then_some(TextSpan { end: start, ..span }),
+                    Some(TextSpan {
+                        start,
+                        end,
+                        style: ResolvedTextStyle {
+                            background: Some(background),
+                            ..span.style
+                        },
+                    }),
+                    (end < span.end).then_some(TextSpan { start: end, ..span }),
+                ]
+                .into_iter()
+                .flatten()
+            })
+            .collect::<Vec<_>>();
+        self.spans.splice(first..end, spans);
+    }
+
+    /// The document fragments covered by this exact UTF-16 range.
+    ///
+    /// Hidden text, literal object replacement characters and untagged
+    /// characters have no source projection. Attachment placeholders are
+    /// skipped because their own text views have separate selections.
+    #[doc(hidden)]
+    pub fn source_fragments(
+        &self,
+        range: Range<u32>,
+    ) -> Option<Vec<crate::selection::TextSourceFragment>> {
+        let mut fragments = Vec::new();
+        let mut at = range.start;
+        let spans = self.source_spans.as_slice();
+        while at < range.end {
+            if self
+                .attachments
+                .binary_search_by_key(&at, |attachment| attachment.index)
+                .is_ok()
+            {
+                at += 1;
+                continue;
+            }
+            let span = spans.get(spans.partition_point(|span| span.range.end <= at))?;
+            if at < span.range.start {
+                return None;
+            }
+            let until = span.range.end.min(range.end);
+            fragments.push(self.source_fragment(span, at..until)?);
+            at = until;
+        }
+        Some(fragments)
+    }
+
+    pub(crate) fn source_fragment(
+        &self,
+        span: &SourceTextSpan,
+        range: Range<u32>,
+    ) -> Option<crate::selection::TextSourceFragment> {
+        let (start, a) = seek(&self.text, span.byte, span.range.start, range.start);
+        let (end, b) = seek(&self.text, start, a, range.end);
+        let first = self.spans.partition_point(|style| style.end <= range.start);
+        if a != range.start
+            || b != range.end
+            || self.spans[first..]
+                .iter()
+                .take_while(|style| style.start < range.end)
+                .any(|style| style.style.hidden || style.style.transform != TextTransform::None)
+        {
+            return None;
+        }
+        let mut source = span.source;
+        let text = &self.text[start..end];
+        source.offset = source.offset.map(|offset| offset + start - span.byte);
+        Some(crate::selection::TextSourceFragment {
+            source,
+            text: text.into(),
+        })
+    }
+
     /// Calls `f` with each piece of `range` (UTF-16 units) that no hidden
     /// run covers, in order. Characters past the runs (a text built without
     /// them) count as shown.
@@ -808,6 +992,8 @@ impl AttributedText {
             selection_color,
             attachments,
             test_ids: _,
+            source_spans: _,
+            selection_revision: _,
         } = self;
         text == &other.text
             && align == &other.align
@@ -879,6 +1065,8 @@ impl AttributedText {
             selection_color,
             attachments,
             test_ids: _,
+            source_spans: _,
+            selection_revision: _,
         } = self;
         text == &other.text
             && spans == &other.spans

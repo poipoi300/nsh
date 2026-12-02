@@ -639,6 +639,7 @@ struct Node {
     props: Option<Box<ViewProps>>,
     /// Raw text content.
     text: String,
+    text_source: Option<crate::selection::TextSourceTag>,
     /// Paragraph settings of a text block or input.
     paragraph: Paragraph,
     image: Option<Box<ImageState>>,
@@ -932,6 +933,7 @@ impl Node {
             logical: None,
             props: None,
             text: String::new(),
+            text_source: None,
             paragraph: Paragraph::default(),
             image: matches!(kind, Kind::Image).then(Box::default),
             scroll: matches!(kind, Kind::Scroll | Kind::List).then(Box::default),
@@ -1071,6 +1073,8 @@ impl<P> TextContext<P> {
         } else {
             let mut text = (*laid.text).clone();
             text.test_ids = self.text.test_ids.clone();
+            text.source_spans = self.text.source_spans.clone();
+            text.selection_revision = self.text.selection_revision;
             Arc::new(text)
         };
         laid.text = text.clone();
@@ -3186,6 +3190,9 @@ impl<M: TextEngine> Core<M> {
         // The components' measurements, with this commit's layout as JS's.
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
+        }
+        for (id, answer) in std::mem::take(&mut self.components.text_sources) {
+            answer.borrow_mut().deliver(self.text_sources(id));
         }
         for (id, answer) in std::mem::take(&mut self.components.scroll_positions) {
             answer.borrow_mut().deliver(self.list_scroll_position(id));
@@ -5781,6 +5788,12 @@ impl<M: TextEngine> Core<M> {
                 self.set_part_class(key, classes::Part::Content, &names);
                 return Ok(());
             }
+            Prop::TextSource(value) => {
+                if node.text_source != value {
+                    node.text_source = value;
+                    rebuild_span = true;
+                }
+            }
             Prop::TestId(value) => {
                 let props = node.props.get_or_insert_default();
                 if props.test_id != value {
@@ -7728,9 +7741,13 @@ impl<M: TextEngine> Core<M> {
         };
         let base = inherited.inherit(&node.text_style);
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let (source, node_id) = (node.text_source.clone(), node.id);
         let inserted = self.update_attachments(key);
         let mut alignments = crate::AttachmentAlignments::default();
         self.collect_text(key, base, &mut text, &mut alignments, false);
+        if let Some(source) = source {
+            text.tag_source(0, 0, node_id, &source);
+        }
         self.hide_attachments(key, false);
         if multiplier != 1.0 {
             for span in &mut text.spans {
@@ -7741,8 +7758,12 @@ impl<M: TextEngine> Core<M> {
             .layout
             .expect("text block has layout");
         let colors_at_draw = self.text_engine.draws_colors_from_text();
+        // A layout context can be recreated while its node stays live. The
+        // mount sequence still distinguishes the old text from the new one.
+        let revision = self.batches.wrapping_add(1) as u32;
         let cx = self.text_cx(layout);
         cx.deferred = deferred;
+        text.selection_revision = cx.text.selection_revision;
         if *cx.text == text && cx.alignments == alignments {
             if inserted {
                 // New attachment views: placed with the next final layout.
@@ -7750,7 +7771,20 @@ impl<M: TextEngine> Core<M> {
             }
             return inserted;
         }
-        if cx.text.test_ids != text.test_ids
+        if cx.text.text != text.text
+            || cx.text.selectable != text.selectable
+            || cx.text.source_spans != text.source_spans
+            || cx
+                .text
+                .attachments
+                .iter()
+                .map(|a| a.index)
+                .ne(text.attachments.iter().map(|a| a.index))
+            || !cx.text.source_spans.is_empty() && (cx.text.has_hidden() || text.has_hidden())
+        {
+            text.selection_revision = revision;
+        }
+        if (cx.text.test_ids != text.test_ids || cx.text.source_spans != text.source_spans)
             && !inserted
             && cx.alignments == alignments
             && cx.text.rendering_eq(&text)
@@ -7832,7 +7866,7 @@ impl<M: TextEngine> Core<M> {
             match child.kind {
                 Kind::RawText => out.push(&child.text, style),
                 Kind::Text => {
-                    let start = out.len_utf16();
+                    let (start, byte) = (out.len_utf16(), out.text.len());
                     let mut inner = style.inherit(&child.text_style);
                     if let Some(b) = span_background(&child.view_style, child.id) {
                         inner.background = Some(b);
@@ -7879,6 +7913,9 @@ impl<M: TextEngine> Core<M> {
                             focus_stop: press
                                 && child.props.as_ref().is_none_or(|p| p.focus_stop(true)),
                         });
+                    }
+                    if let Some(source) = &child.text_source {
+                        out.tag_source(byte, start, child.id, source);
                     }
                     if let Some(test_id) = child.props.as_ref().and_then(|p| p.test_id.clone()) {
                         out.test_ids.push(crate::text::SpanTestId {

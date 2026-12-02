@@ -316,8 +316,10 @@ final class Mounter {
                     // updating live allocates nothing for it.
                     boolean uniform = b.getInt() != 0;
                     int uniformColor = b.getInt();
+                    int selectionRevision = b.getInt();
                     if (v instanceof TextBox) {
                         TextBox t = (TextBox) v;
+                        t.selectionRevision = selectionRevision;
                         t.setSelectable(selectable == 1, selectable == 0, selectionColor);
                         t.setLayout((Layout) layout, x * density, y * density, w * density, h * density);
                         t.recolor(uniform, uniformColor, effects.get(t.id));

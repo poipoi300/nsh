@@ -334,7 +334,7 @@ pub(crate) struct Run {
     /// They stay in the run, whose shaping and bidi order they keep.
     pub(crate) links: Vec<(u32, u32, u16)>,
     /// It ends with a truncated line's `…`, which belongs to no offset.
-    ellipsis: bool,
+    pub(crate) ellipsis: bool,
     /// What follows the run when the text is copied: the line's break (a
     /// newline, or the spaces a wrap dropped) after its last run.
     pub(crate) after: String,

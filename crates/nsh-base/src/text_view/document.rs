@@ -41,12 +41,34 @@ impl Document {
     /// items and table rows by line breaks, table cells by tabs (what a
     /// copy of the whole document gives).
     pub fn plain_text(&self) -> String {
+        self.write_plain_text(|_, _, _| {})
+    }
+
+    pub(super) fn plain_text_layout(&self) -> (String, Vec<usize>, Vec<Vec<usize>>) {
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        let mut notes = vec![Vec::new(); self.footnotes.len()];
+        let text = self.write_plain_text(|footnote, _, offset| {
+            if let Some(index) = footnote {
+                notes[index].push(offset);
+            } else {
+                blocks.push(offset);
+            }
+        });
+        (text, blocks, notes)
+    }
+
+    fn write_plain_text(&self, mut start: impl FnMut(Option<usize>, &Block, usize)) -> String {
         let mut out = String::new();
-        let notes = self.footnotes.iter().flat_map(|f| f.children.iter());
-        for block in self.blocks.iter().chain(notes) {
+        let notes = self
+            .footnotes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, f)| f.children.iter().map(move |block| (Some(i), block)));
+        for (note, block) in self.blocks.iter().map(|block| (None, block)).chain(notes) {
             if !out.is_empty() {
                 out.push_str("\n\n");
             }
+            start(note, block, out.len());
             block.write_text(&mut out);
         }
         out
@@ -688,6 +710,12 @@ impl CustomNode {
     pub fn with_content(mut self, content: Vec<Inline>) -> Self {
         self.content = content;
         self
+    }
+
+    pub(super) fn plain_text_len(&self) -> usize {
+        let mut text = String::new();
+        self.write_text(&mut text);
+        text.len()
     }
 
     fn write_text(&self, out: &mut String) {

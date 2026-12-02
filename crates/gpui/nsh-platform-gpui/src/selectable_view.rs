@@ -65,7 +65,7 @@ struct Active {
     /// The mouse button is down in the area.
     gesture: Option<Gesture>,
     /// The selected text last reported to the area's `onSelectionChange`.
-    reported: String,
+    reported: (String, String),
 }
 
 /// A press in an area, while the button is down.
@@ -123,6 +123,10 @@ impl SelectionTexts for AreaTexts {
             .and_then(|(x, y)| t.to_root.unproject(x, y))
             .and_then(|(x, y)| crate::text::caret_at(&t.view.state(), x, y))
             .unwrap_or(0)
+    }
+
+    fn selection_revision(&self, i: usize) -> u32 {
+        self.texts[i].text.selection_revision
     }
 
     fn key(&self, i: usize) -> u64 {
@@ -278,7 +282,7 @@ fn with_area<R>(surface: u64, area: &NshView, f: impl FnOnce(&mut Active) -> R) 
             seen: Vec::new(),
             highlighted: Vec::new(),
             gesture: None,
-            reported: String::new(),
+            reported: Default::default(),
         });
         (old, f(a))
     });
@@ -302,19 +306,25 @@ fn report(surface: u64) {
         if !listens {
             return None;
         }
-        let (text, start) = if a.model.is_empty() {
-            (String::new(), 0)
+        let (text, start, runs) = if a.model.is_empty() {
+            (String::new(), 0, String::new())
         } else {
             AreaTexts::of(&a.area).map_or_else(
-                || (String::new(), 0),
-                |t| (a.model.text(&t), a.model.start_offset(&t)),
+                || (String::new(), 0, String::new()),
+                |t| {
+                    (
+                        a.model.text(&t),
+                        a.model.start_offset(&t),
+                        a.model.selection_runs(&t),
+                    )
+                },
             )
         };
-        if text == a.reported {
+        if (&text, &runs) == (&a.reported.0, &a.reported.1) {
             return None;
         }
-        a.reported.clone_from(&text);
-        Some((id, text, start))
+        a.reported = (text.clone(), runs.clone());
+        Some((id, text, start, runs))
     });
     if let Some(change) = change {
         send(surface, change);
@@ -324,14 +334,14 @@ fn report(surface: u64) {
 /// Reports `""` for `old`, an area that lost its selection, if it last
 /// reported a selected text and is still shown.
 fn cleared(old: &Active) {
-    if !old.reported.is_empty() && old.area.attached() {
+    if !old.reported.0.is_empty() && old.area.attached() {
         let id = old.area.state().id;
-        send(old.surface, (id, String::new(), 0));
+        send(old.surface, (id, String::new(), 0, String::new()));
     }
 }
 
 /// Sends `onSelectionChange` with `text` to view `id` of `surface`.
-fn send(surface: u64, (id, text, start): (NodeId, String, u32)) {
+fn send(surface: u64, (id, text, start, runs): (NodeId, String, u32, String)) {
     if let Some(surface) = Surface::by_key(surface) {
         surface.event(
             id,
@@ -339,6 +349,7 @@ fn send(surface: u64, (id, text, start): (NodeId, String, u32)) {
             EventPayload::Map(vec![
                 ("text", PayloadValue::Str(text)),
                 ("start", PayloadValue::Number(f64::from(start))),
+                ("selectionRuns", PayloadValue::Str(runs)),
             ]),
         );
     }

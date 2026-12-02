@@ -234,6 +234,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 // The one color all of it is drawn in, if there is one: a
                 // change of it transitions (`transition-colors`, `TextBox`).
                 opt_color(&mut e, text.uniform_color());
+                e.int(text.selection_revision as i32);
             }
             MountItem::Events { id, events } => {
                 e.int(EVENTS);

@@ -468,6 +468,20 @@ impl ElementRef {
         answer
     }
 
+    /// The source-tagged selectable text mounted within this view.
+    #[doc(hidden)]
+    pub fn text_sources(&self) -> Answer<Vec<crate::selection::MountedTextSource>> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::TextSources(node, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(Vec::new());
+        }
+        answer
+    }
+
     /// How long the element's transitions run (`transition*`: the
     /// longest duration plus its delay), with the styles of the commit
     /// this call goes out with, so a class or style set before it counts;

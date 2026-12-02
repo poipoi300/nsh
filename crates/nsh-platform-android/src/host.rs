@@ -1872,6 +1872,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
                 "total" => "total",
                 "error" => "error",
                 "text" => "text",
+                "selectionRuns" => "selectionRuns",
                 "has" => "has",
                 "opened" => "opened",
                 "permission" => "permission",

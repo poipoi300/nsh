@@ -26,6 +26,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
     }
 
     final int id;
+    int selectionRevision;
     boolean clip;
     /** Accessibility from the app's properties, if any. */
     A11y a11y;

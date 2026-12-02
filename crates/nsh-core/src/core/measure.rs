@@ -402,6 +402,69 @@ impl<M: TextEngine> Core<M> {
         ));
     }
 
+    fn selectable_text(&self, key: Key) -> Option<&crate::AttributedText> {
+        let node = &self.nodes[key as usize];
+        let super::LeafContext::Text(cx) = self.layout.get_node_context(node.layout?)? else {
+            return None;
+        };
+        let laid = cx.laid_out.as_ref()?;
+        (laid.text.selectable != Some(false)).then_some(&laid.text)
+    }
+
+    fn hidden_for_selection(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        (!node.created && !node.inline)
+            || node.view_style.hidden
+            || node.hidden_in_text
+            || self.displays_none(key)
+    }
+
+    pub(super) fn text_sources(&self, id: NodeId) -> Vec<crate::selection::MountedTextSource> {
+        let Ok(root) = self.key(id) else {
+            return Vec::new();
+        };
+        let mut stack = vec![root];
+        let mut fragments = Vec::new();
+        while let Some(key) = stack.pop() {
+            if self.hidden_for_selection(key) {
+                continue;
+            }
+            if let Some(text) = self.selectable_text(key) {
+                fragments.extend(text.source_spans.iter().filter_map(|span| {
+                    span.source.offset?;
+                    Some(crate::selection::MountedTextSource {
+                        node: self.nodes[key as usize].id,
+                        range: span.range.clone(),
+                        fragment: text.source_fragment(span, span.range.clone())?,
+                    })
+                }));
+            }
+            stack.extend(self.nodes[key as usize].children.iter().rev().copied());
+        }
+        fragments
+    }
+
+    fn selection_sources(
+        &self,
+        id: NodeId,
+        runs: &str,
+    ) -> Option<Vec<crate::selection::TextSourceFragment>> {
+        let root = self.key(id).ok()?;
+        let mut fragments = Vec::new();
+        for run in crate::selection::selection_runs(runs)? {
+            let key = self.key(run.node).ok()?;
+            if !self.is_ancestor(root, key) || self.hidden_for_selection(key) {
+                return None;
+            }
+            let text = self.selectable_text(key)?;
+            if text.selection_revision != run.revision {
+                return None;
+            }
+            fragments.extend(text.source_fragments(run.range)?);
+        }
+        Some(fragments)
+    }
+
     /// Completes a selectable view's `onSelectionChange` payload from its
     /// platform: adds `pageBounds`, its `bounds` (the selected text in the
     /// view) moved by where the view is in its root view, as
@@ -411,6 +474,13 @@ impl<M: TextEngine> Core<M> {
         let EventPayload::Map(fields) = payload else {
             return;
         };
+        if let Some((_, PayloadValue::Str(runs))) =
+            fields.iter().find(|(key, _)| *key == "selectionRuns")
+            && let Some(fragments) = self.selection_sources(id, runs)
+            && let Ok(encoded) = serde_json::to_string(&fragments)
+        {
+            fields.push(("selectionSources", PayloadValue::Str(encoded)));
+        }
         if fields.iter().any(|(k, _)| *k == "pageBounds") {
             return;
         }

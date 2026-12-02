@@ -569,6 +569,7 @@ pub struct ElNode {
 #[doc(hidden)]
 pub type BoundListConfig = Rc<dyn Fn(&mut ListConfig)>;
 
+crate::static_reactive!(crate::selection::TextSourceTag: crate::selection::TextSourceTag);
 crate::static_reactive!(AccessibilityState: AccessibilityState);
 crate::static_reactive!(EdgeInsets: EdgeInsets);
 crate::static_reactive!(Style: Style);
@@ -2392,6 +2393,19 @@ fn span(mut el: ElNode) -> ElNode {
 }
 
 impl Text {
+    /// Tags this text (or an inline span) with its document coordinates.
+    /// The source text must be identical to the mounted content of the span.
+    #[doc(hidden)]
+    pub fn text_source(
+        mut self,
+        source: impl IntoReactive<crate::selection::TextSourceTag>,
+    ) -> Self {
+        self.0.bind_attr(source, |attrs, source| {
+            super::host::set_in(&mut attrs.props, Prop::TextSource(Some(source)));
+        });
+        self
+    }
+
     /// The highlight of its selection, when it is selectable.
     pub fn selection_color(mut self, color: impl IntoReactive<Hsla>) -> Self {
         super::host::bind_prop(&mut self.0, color, |c: Hsla| {

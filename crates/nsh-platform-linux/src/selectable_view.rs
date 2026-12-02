@@ -83,7 +83,7 @@ struct Area {
     /// Its keys and focus controllers.
     controllers: [gtk::EventController; 2],
     /// The selected text last reported to its `onSelectionChange`.
-    reported: String,
+    reported: (String, String),
 }
 
 /// The mouse pressed in an area.
@@ -143,6 +143,10 @@ impl SelectionTexts for Texts {
 
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.items[i].frame
+    }
+
+    fn selection_revision(&self, i: usize) -> u32 {
+        self.items[i].text.selection_revision
     }
 
     fn key(&self, i: usize) -> u64 {
@@ -400,7 +404,7 @@ impl Area {
             kept: KeptRows::default(),
             dirty: true,
             controllers: [keys.upcast(), focus.upcast()],
-            reported: String::new(),
+            reported: Default::default(),
         }
     }
 
@@ -808,19 +812,23 @@ fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
     if !area.state().events.contains(EventKind::SelectionChange) {
         return;
     }
-    let (text, start) = {
+    let (text, start, runs) = {
         let mut areas = surface.selection.areas.borrow_mut();
         let Some(a) = areas.get_mut(&id) else { return };
-        let (text, start) = if a.model.is_empty() {
-            (String::new(), 0)
+        let (text, start, runs) = if a.model.is_empty() {
+            (String::new(), 0, String::new())
         } else {
-            (a.model.text(texts), a.model.start_offset(texts))
+            (
+                a.model.text(texts),
+                a.model.start_offset(texts),
+                a.model.selection_runs(texts),
+            )
         };
-        if text == a.reported {
+        if (&text, &runs) == (&a.reported.0, &a.reported.1) {
             return;
         }
-        a.reported.clone_from(&text);
-        (text, start)
+        a.reported = (text.clone(), runs.clone());
+        (text, start, runs)
     };
     surface.event(
         id,
@@ -828,6 +836,7 @@ fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
         EventPayload::Map(vec![
             ("text", PayloadValue::Str(text)),
             ("start", PayloadValue::Number(f64::from(start))),
+            ("selectionRuns", PayloadValue::Str(runs)),
         ]),
     );
 }

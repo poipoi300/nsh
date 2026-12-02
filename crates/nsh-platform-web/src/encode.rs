@@ -1161,9 +1161,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     out.s.push(']');
                 }
-                if !run.after.is_empty() {
+                if !run.after.is_empty() || run.ellipsis {
                     out.s.push(',');
                     push_str(&mut out.s, &run.after);
+                }
+                if run.ellipsis {
+                    out.s.push_str(",true");
                 }
                 out.s.push(']');
             }
@@ -1184,7 +1187,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 Some(c) => out.str(&css_color(c)),
                 None => out.raw("null"),
             };
-            if !layout.backgrounds.is_empty() || !text.links.is_empty() {
+            {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
                 out.s.push_str(",[");
                 for (i, b) in layout.backgrounds.iter().enumerate() {
@@ -1201,7 +1204,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 out.s.push(']');
             }
-            if !text.links.is_empty() {
+            {
                 // Links, as runs name them: `[node, events]`.
                 out.s.push_str(",[");
                 for (i, link) in text.links.iter().enumerate() {
@@ -1214,7 +1217,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 out.s.push(']');
             }
-            out.end();
+            out.num(text.selection_revision).end();
         }
         MountItem::Events { id, events } => {
             out.item("e").num(*id);

@@ -479,3 +479,262 @@ fn a_wide_image_on_its_own_is_at_most_as_wide_as_the_text() {
         "the aspect ratio kept: {bounds:?}"
     );
 }
+
+const SOURCE_OFFSET_DOCUMENT: &str = "\
+<pre></pre><p></p>
+
+Before <mark>🦀 repeated</mark> and [linked](#anchor).
+
+---
+
+> - outer
+>   - inner
+>     - words
+> - last
+
+<details open><summary>Disclosure</summary>
+Details body
+</details>
+
+| Header A | Header B |
+| --- | --- |
+| Cell A | Cell B |
+
+```
+code body
+
+```
+
+Check $x + 1$.
+
+$$
+y + 2
+$$
+
+![alt](no-image.png) after image
+
+chip follows
+";
+
+#[component]
+fn SourceOffsetsFixture() -> impl IntoElement {
+    use nsh_base::text_view::{Block, CustomNode, Inline, MarkdownOptions, Parser, TextViewSource};
+
+    let mut doc = Parser::new()
+        .options(MarkdownOptions {
+            math: true,
+            ..Default::default()
+        })
+        .markdown(SOURCE_OFFSET_DOCUMENT);
+    doc.blocks.push(Block::paragraph(vec![Inline::Custom(
+        CustomNode::new("chip").with_text("chip label"),
+    )]));
+    doc.blocks.push(Block::paragraph(vec![Inline::text(
+        "literal \u{fffc} unavailable",
+    )]));
+    doc.blocks
+        .push(Block::paragraph(vec![Inline::text("after literal")]));
+    doc.blocks.push(Block::paragraph(vec![Inline::Custom(
+        CustomNode::new("wrong").with_text("authored word"),
+    )]));
+    let document = TextViewSource::new(doc.plain_text());
+    let plain = document.plain_text().to_owned();
+    let range = plain.find("repeated").unwrap()..plain.find("repeated").unwrap() + 8;
+    let source = document.clone().with_highlight(computed(move || {
+        Some((
+            range.clone(),
+            nsh_core::color::hsla(0.6, 1.0, 0.5, 0.6).into(),
+        ))
+    }));
+    let result = signal(None::<String>);
+    let layout = element_ref();
+    let read = document.clone();
+    view()
+        .element_ref(&layout)
+        .test_id("offsets")
+        .selectable(true)
+        .on_text_selection_change(move |event: &nsh_core::element::TextSelectionEvent| {
+            let selected = document.selection_range(event);
+            result.set(Some(selected.map_or_else(
+                || "Selection declined".into(),
+                |range| {
+                    format!(
+                        "Selection {}..{} {:?}",
+                        range.start,
+                        range.end,
+                        &plain[range.clone()]
+                    )
+                },
+            )));
+        })
+        .child(
+            text_view()
+                .document(doc)
+                .source(Some(source))
+                .selectable(true)
+                .render_custom(|node: &CustomNode| {
+                    let source = TextViewSource::rendering().unwrap();
+                    let text = if node.name == "wrong" {
+                        text("differentword")
+                    } else {
+                        text(node.text.clone())
+                    };
+                    view().child(source.tag(text, &node.text, 0..node.text.len()))
+                })
+                .render_image(|_: &nsh_base::text_view::Image| view().size(px(16.))),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("read-spans")
+                .child(text("Read spans"))
+                .on_press(move || {
+                    let read = read.clone();
+                    spawn(async move {
+                        let spans = read.mounted_spans(layout).await;
+                        let chip = spans
+                            .iter()
+                            .find(|span| &read.plain_text()[span.source.clone()] == "chip label");
+                        assert_eq!(chip.unwrap().mounted, 0..10);
+                        assert!(
+                            !spans
+                                .iter()
+                                .any(|span| &read.plain_text()[span.source.clone()]
+                                    == "authored word")
+                        );
+                        result.set(Some("Mounted spans verified".into()));
+                    });
+                }),
+        )
+        .child(text(move || result.get().unwrap_or_default()).select_none())
+}
+
+static MOUNT_OFFSETS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn mounted_source_offsets() -> Headless {
+    let _mount = MOUNT_OFFSETS.lock().unwrap();
+    let mut app = Headless::start(EngineConfig {
+        viewport: size(px(1000.), px(1600.)),
+        ..EngineConfig::new(Root::of::<SourceOffsetsFixture>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+fn select_source_offset(app: &mut Headless, label: &str, range: std::ops::Range<u32>, stale: bool) {
+    use nsh_core::{EventKind, EventPayload, PayloadValue};
+
+    let (id, revision) = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find_map(|node| {
+            let run = node.text?;
+            run.text
+                .text
+                .contains(label)
+                .then_some((node.id, run.text.selection_revision))
+        })
+        .unwrap_or_else(|| panic!("unmounted {label:?}"));
+    let revision = if stale {
+        revision.wrapping_sub(1)
+    } else {
+        revision
+    };
+    app.engine().control().dispatch_event(
+        app.screen().id("id:offsets").unwrap(),
+        EventKind::SelectionChange,
+        EventPayload::Map(vec![
+            ("text", PayloadValue::Str(label.into())),
+            (
+                "selectionRuns",
+                PayloadValue::Str(format!("{id}@{revision}:{}-{};", range.start, range.end)),
+            ),
+        ]),
+    );
+    assert!(app.settle());
+}
+
+#[test]
+fn mounted_source_offsets_cover_document_constructs() {
+    use nsh_base::text_view::{MarkdownOptions, Parser};
+
+    let mut app = mounted_source_offsets();
+    let plain = Parser::new()
+        .options(MarkdownOptions {
+            math: true,
+            ..Default::default()
+        })
+        .markdown(SOURCE_OFFSET_DOCUMENT)
+        .plain_text();
+    let chip_offset = plain.len() + 2;
+    for needle in [
+        "outer",
+        "inner",
+        "words",
+        "last",
+        "Disclosure",
+        "Details body",
+        "Header A",
+        "Cell B",
+        "code body",
+        "x + 1",
+        "y + 2",
+        "linked",
+        "after image",
+        "chip label",
+        "after literal",
+    ] {
+        let run = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter_map(|node| node.text)
+            .find(|run| run.text.text.contains(needle))
+            .unwrap_or_else(|| panic!("unmounted {needle:?}"));
+        let byte = run.text.text.find(needle).unwrap();
+        let start = run.text.text[..byte].encode_utf16().count() as u32;
+        let end = start + needle.encode_utf16().count() as u32;
+        select_source_offset(&mut app, needle, start..end, false);
+        let at = match needle {
+            "chip label" => chip_offset,
+            "after literal" => chip_offset + "chip label\n\nliteral \u{fffc} unavailable\n\n".len(),
+            _ => plain.find(needle).unwrap(),
+        };
+        assert!(
+            app.shows(&format!("Selection {at}..{} {needle:?}", at + needle.len())),
+            "{needle:?}"
+        );
+    }
+    app.press("id:read-spans").unwrap();
+    app.wait_for("Mounted spans verified").unwrap();
+}
+
+#[test]
+fn mounted_source_offsets_decline_stale_mismatched_or_invalid_positions() {
+    let mut app = mounted_source_offsets();
+    for (label, range, stale) in [
+        ("outer", 0..5, true),
+        ("differentword", 9..13, false),
+        ("literal", 0..7, false),
+        ("Before", 8..9, false), // inside the crab's UTF-16 pair
+        ("Before", 0..100, false),
+        ("•", 0..1, false),
+    ] {
+        select_source_offset(&mut app, label, range, stale);
+        assert!(app.shows("Selection declined"), "{label:?}");
+    }
+    let marked = app
+        .screen()
+        .span_style("text:repeated")
+        .unwrap()
+        .background
+        .unwrap();
+    let original = app
+        .screen()
+        .span_style("text:🦀")
+        .unwrap()
+        .background
+        .unwrap();
+    assert_ne!(marked.color, original.color);
+}

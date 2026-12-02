@@ -128,6 +128,10 @@ pub struct TextSelectionEvent {
     /// [`crate::overlay::OverlayAnchor::Bounds`] places an overlay against
     /// it.
     pub page_bounds: Option<Bounds<Points>>,
+    /// Source fragments of this selection, if the platform and the text
+    /// renderer provide coordinates. `None` means the selection contains
+    /// text whose origin could not be proved.
+    pub source_fragments: Option<Vec<crate::selection::TextSourceFragment>>,
 }
 
 /// Where an input's caret is (`on_caret_move`): what opens at it (an `@`
@@ -499,6 +503,8 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
         start,
         bounds: optional_bounds("bounds"),
         page_bounds: optional_bounds("pageBounds"),
+        source_fragments: string(p, "selectionSources")
+            .and_then(|value| serde_json::from_str(value).ok()),
     }))
 }
 

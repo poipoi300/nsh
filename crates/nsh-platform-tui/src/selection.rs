@@ -48,7 +48,7 @@ pub(crate) struct Selection {
     follow: bool,
     /// The selectable view and selected text last reported to its
     /// `onSelectionChange` (kept when the selection clears).
-    reported: Option<(NodeId, String)>,
+    reported: Option<(NodeId, String, String)>,
 }
 
 /// How often a drag held past a scroll view's edge scrolls it, by as many
@@ -95,6 +95,16 @@ impl SelectionTexts for Texts<'_> {
     fn len(&self) -> usize {
         self.geometry.len()
     }
+    fn selection_revision(&self, i: usize) -> u32 {
+        self.tree
+            .get(self.geometry[i].id)
+            .unwrap()
+            .text_content
+            .as_ref()
+            .unwrap()
+            .selection_revision
+    }
+
     fn key(&self, i: usize) -> u64 {
         u64::from(self.geometry[i].id)
     }
@@ -178,33 +188,40 @@ impl Selection {
         &mut self,
         tree: &Mounter,
         geometry: &[Geometry],
-    ) -> Vec<(NodeId, String, u32)> {
+    ) -> Vec<(NodeId, String, u32, String)> {
         let mut out = Vec::new();
         let current = self.root.filter(|&root| {
             tree.get(root).is_some_and(|view| {
                 view.props.selectable_view && view.events.contains(EventKind::SelectionChange)
             })
         });
-        if let Some((id, text)) = &self.reported
+        if let Some((id, text, _)) = &self.reported
             && Some(*id) != current
         {
             if !text.is_empty() && tree.get(*id).is_some() {
-                out.push((*id, String::new(), 0));
+                out.push((*id, String::new(), 0, String::new()));
             }
             self.reported = None;
         }
         if let Some(root) = current {
-            let (text, start) = if self.model.is_empty() {
-                (String::new(), 0)
+            let (text, start, runs) = if self.model.is_empty() {
+                (String::new(), 0, String::new())
             } else {
                 let texts = Texts::new(tree, geometry, root);
-                (self.model.text(&texts), self.model.start_offset(&texts))
+                (
+                    self.model.text(&texts),
+                    self.model.start_offset(&texts),
+                    self.model.selection_runs(&texts),
+                )
             };
-            let last = self.reported.as_ref().map_or("", |(_, t)| t.as_str());
-            if text != last {
-                out.push((root, text.clone(), start));
+            let last = self
+                .reported
+                .as_ref()
+                .map_or(("", ""), |(_, t, r)| (t.as_str(), r.as_str()));
+            if (text.as_str(), runs.as_str()) != last {
+                out.push((root, text.clone(), start, runs.clone()));
             }
-            self.reported = Some((root, text));
+            self.reported = Some((root, text, runs));
         }
         out
     }

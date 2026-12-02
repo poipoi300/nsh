@@ -161,6 +161,10 @@ impl SelectionTexts for Texts {
         crate::text::caret_at(&self.views[i].state(), x, y).unwrap_or(0)
     }
 
+    fn selection_revision(&self, i: usize) -> u32 {
+        self.texts[i].selection_revision
+    }
+
     fn key(&self, i: usize) -> u64 {
         u64::from(self.views[i].id())
     }
@@ -247,6 +251,7 @@ struct Current {
 struct Selected {
     text: String,
     start: u32,
+    runs: String,
     bounds: Option<Bounds<Points>>,
 }
 
@@ -413,6 +418,7 @@ fn report(surface: u64) {
             Selected {
                 text: current.model.text(&texts),
                 start: current.model.start_offset(&texts),
+                runs: current.model.selection_runs(&texts),
                 bounds: current.model.selected_bounds(&texts),
             }
         };
@@ -434,6 +440,7 @@ fn send(surface: &Surface, id: NodeId, selected: Selected) {
     let mut fields = vec![
         ("text", PayloadValue::Str(selected.text)),
         ("start", PayloadValue::Number(f64::from(selected.start))),
+        ("selectionRuns", PayloadValue::Str(selected.runs)),
     ];
     if let Some(bounds) = selected.bounds {
         fields.push(("bounds", PayloadValue::Bounds(bounds)));

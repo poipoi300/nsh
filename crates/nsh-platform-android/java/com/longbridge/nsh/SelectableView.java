@@ -55,6 +55,7 @@ final class SelectableView implements SelectionHandle.Owner {
     private final int id;
     /** The selected text last reported to the area's {@code onSelectionChange}. */
     private String reported = "";
+    private String reportedRuns = "";
     /** The area's view is gone: clearing reports nothing. */
     private boolean removed;
     /** The native model while there is a selection, else 0. */
@@ -98,10 +99,24 @@ final class SelectableView implements SelectionHandle.Owner {
     }
 
     /** Reports {@code text}, the selected text, to {@code onSelectionChange} when it changed and JS listens. */
-    private void report(String text) {
-        if (text.equals(reported) || !mounter.wants(id, Native.SELECTION_CHANGE)) return;
+    private void report(String text, int[] ranges) {
+        if (!mounter.wants(id, Native.SELECTION_CHANGE)) return;
+        StringBuilder encoded = new StringBuilder();
+        if (!text.isEmpty() && ranges != null) {
+            for (int i = 0; i + 2 < ranges.length; i += 3) {
+                int index = ranges[i];
+                if (index < 0 || index >= texts.size()) return;
+                TextBox box = texts.get(index);
+                encoded.append(Integer.toUnsignedString(box.id)).append('@')
+                    .append(Integer.toUnsignedString(box.selectionRevision)).append(':')
+                    .append(ranges[i + 1]).append('-').append(ranges[i + 2]).append(';');
+            }
+        }
+        String runs = encoded.toString();
+        if (text.equals(reported) && runs.equals(reportedRuns)) return;
         reported = text;
-        mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"text"}, new Object[] {text});
+        reportedRuns = runs;
+        mounter.eventMap(id, Native.SELECTION_CHANGE, new String[] {"text", "selectionRuns"}, new Object[] {text, runs});
     }
 
     /** Whether the long press selected and the gesture goes on (presses are cancelled). */
@@ -199,7 +214,7 @@ final class SelectableView implements SelectionHandle.Owner {
         if (m != null) m.finish();
         nativeDestroy(h);
         if (removed) reported = "";
-        else report("");
+        else report("", null);
     }
 
     /** Whether the screen point is on one of the handles (a touch there keeps the selection). */
@@ -389,11 +404,11 @@ final class SelectableView implements SelectionHandle.Owner {
         // Scrolled away, the ends' rows must not be recycled.
         int[] kept = nativeKept(handle);
         if (kept != null) Native.keepRendered(mounter.handle(), kept);
+        int[] ranges = nativeRanges(handle, this);
         if (mounter.wants(id, Native.SELECTION_CHANGE)) {
             String text = empty() ? "" : nativeText(handle, this);
-            report(text != null ? text : "");
+            report(text != null ? text : "", ranges);
         }
-        int[] ranges = nativeRanges(handle, this);
         java.util.ArrayList<TextBox> now = new java.util.ArrayList<>();
         if (ranges != null) {
             for (int i = 0; i + 2 < ranges.length; i += 3) {

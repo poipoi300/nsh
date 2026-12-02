@@ -3525,6 +3525,9 @@ pub enum Prop {
     /// `testID`: an identifier for UI tests.
     #[prop(js = "testID")]
     TestId(Option<Arc<str>>),
+    /// Source coordinates for text rendered from a document (Rust only).
+    #[prop(internal, reset = Prop::TextSource(None))]
+    TextSource(Option<crate::selection::TextSourceTag>),
     /// `web={{ element }}`: the HTML element the web draws the view or text
     /// as (`"p"`, `"nav"`, `"article"`, ...), for what `role` cannot say;
     /// the other platforms keep the view as it is.

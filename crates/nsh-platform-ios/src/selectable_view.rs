@@ -119,6 +119,10 @@ impl SelectionTexts for AreaTexts {
         e.view.closest_offset(local) as u32
     }
 
+    fn selection_revision(&self, i: usize) -> u32 {
+        self.entries[i].text.selection_revision
+    }
+
     fn key(&self, i: usize) -> u64 {
         // The text's node id.
         self.entries[i].view.tag() as u64
@@ -276,7 +280,7 @@ pub(crate) struct AreaIvars {
     /// JS listens to the area's `onSelectionChange`.
     listens: Cell<bool>,
     /// The selected text last reported to `onSelectionChange`.
-    reported: RefCell<String>,
+    reported: RefCell<(String, String)>,
 }
 
 define_class!(
@@ -870,19 +874,26 @@ impl AreaResponder {
         if !self.ivars().listens.get() {
             return;
         }
-        let (text, start) = {
+        let (text, start, runs) = {
             let model = self.ivars().model.borrow();
             if model.is_empty() {
-                (String::new(), 0)
+                (String::new(), 0, String::new())
             } else {
                 let texts = self.ivars().texts.borrow();
-                (model.text(&*texts), model.start_offset(&*texts))
+                (
+                    model.text(&*texts),
+                    model.start_offset(&*texts),
+                    model.selection_runs(&*texts),
+                )
             }
         };
-        if *self.ivars().reported.borrow() == text {
-            return;
+        {
+            let mut reported = self.ivars().reported.borrow_mut();
+            if (&reported.0, &reported.1) == (&text, &runs) {
+                return;
+            }
+            *reported = (text.clone(), runs.clone());
         }
-        *self.ivars().reported.borrow_mut() = text.clone();
         // Not borrowed while the handler runs: it may detach the area.
         let control = self.ivars().control.borrow().clone();
         if let Some(control) = control {
@@ -892,6 +903,7 @@ impl AreaResponder {
                 EventPayload::Map(vec![
                     ("text", PayloadValue::Str(text)),
                     ("start", PayloadValue::Number(f64::from(start))),
+                    ("selectionRuns", PayloadValue::Str(runs)),
                 ]),
             );
         }

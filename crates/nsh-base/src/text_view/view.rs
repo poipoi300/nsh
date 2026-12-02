@@ -13,7 +13,7 @@ use nsh_core::{
 
 use super::{
     Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Image, ImageLength, Inline,
-    ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table,
+    ListItem, MarkdownExtension, MarkdownOptions, MarkdownPlugins, Parser, Table, TextViewSource,
     parts::{TextViewClasses, TextViewPart as Part, TextViewParts, TextViewStyles},
     selection::{Reported, Source, TextSelectionOptions, selected},
 };
@@ -37,6 +37,9 @@ pub struct TextViewProps {
     /// The document as blocks the app made, when neither `markdown` nor
     /// `html` is given.
     pub document: Prop<Option<Document>>,
+    /// Source coordinates for the document's mounted selectable text.
+    #[prop(rust_only)]
+    pub source: Prop<Option<TextViewSource>>,
     /// The Markdown syntax read beyond CommonMark and GitHub's.
     #[prop(default)]
     pub options: Prop<MarkdownOptions>,
@@ -289,8 +292,26 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             props.document.get().unwrap_or_default()
         }
     });
+    let source_layout = computed(move || {
+        let source = props.source.get()?;
+        let (plain, blocks, notes) = document.with(Document::plain_text_layout);
+        (source.plain_text() == plain).then(|| (source, Rc::new(blocks), Rc::new(notes)))
+    });
     let blocks = computed(move || {
-        document.with(|d| d.blocks.iter().cloned().enumerate().collect::<Vec<_>>())
+        let layout = source_layout.get();
+        document.with(|d| {
+            d.blocks
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(index, block)| {
+                    let source = layout.as_ref().and_then(|(source, offsets, _)| {
+                        Some((source.clone(), *offsets.get(index)?))
+                    });
+                    (index, block, source)
+                })
+                .collect::<Vec<_>>()
+        })
     });
     let count = computed(move || blocks.with(Vec::len));
     let footnotes = computed(move || document.with(|d| d.footnotes.clone()));
@@ -341,7 +362,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             blocks,
             // By position and kind: the block a stream is writing keeps its
             // row, and its row alone is made again.
-            |(index, block): &(usize, Block)| (*index, block.kind().to_owned()),
+            |(index, block, _)| (*index, block.kind().to_owned()),
             move |item, index| {
                 let plugins = row_plugins.clone();
                 // A memo: a block added after this one runs it again only
@@ -352,14 +373,18 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 let before = computed(move || {
                     let i = index.get();
                     blocks.with(|b| {
-                        Before::of(shown_before(b[..i.min(b.len())].iter().map(|(_, b)| b)))
+                        Before::of(shown_before(b[..i.min(b.len())].iter().map(|(_, b, _)| b)))
                     })
                 });
                 // A node as the row's root: an `Each` keeps rows by their
                 // root's key, which a region has none of.
                 view().child(dynamic(move || {
-                    let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
-                    let (i, block) = item.get();
+                    let (i, block, source) = item.get();
+                    let mut cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+                    if let Some((source, start)) = source {
+                        cx.source = Some(source);
+                        cx.position.set(start);
+                    }
                     cx.block(&block, &i.to_string(), last.get(), before.get())
                 }))
             },
@@ -369,7 +394,11 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             if notes.is_empty() {
                 return None;
             }
-            let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+            let mut cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+            let starts = source_layout.get().map(|(source, _, starts)| {
+                cx.source = Some(source);
+                starts
+            });
             // A terminal's blank row before them, as before a block.
             let footnotes = view()
                 .flex_col()
@@ -378,22 +407,28 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 .line_height(px(SMALL_SIZE * 1.6))
                 .text_color(move || theme().muted_foreground);
             let gap = is_terminal().then(|| view().h(crate::terminal::cell_height()));
-            Some(
-                cx.part(footnotes.child(gap), Part::Footnotes)
-                    .children(notes.iter().map(|note| {
-                        let key = format!("f{}", note.index);
-                        cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
-                            .child(cx.part(text(format!("{}.", note.index)), Part::FootnoteLabel))
-                            .child(cx.with_line(SMALL_SIZE * 1.6, || {
-                                cx.blocks(
-                                    view().flex_col().flex_1().gap(px(4.0)),
-                                    &note.children,
-                                    &key,
-                                    false,
-                                )
-                            }))
-                    })),
-            )
+            Some(cx.part(footnotes.child(gap), Part::Footnotes).children(
+                notes.iter().enumerate().map(|(index, note)| {
+                    let key = format!("f{}", note.index);
+                    cx.part(view().flex_row().gap(px(6.0)), Part::Footnote)
+                        .child(cx.part(
+                            cx.decoration(text(format!("{}.", note.index))),
+                            Part::FootnoteLabel,
+                        ))
+                        .child(cx.with_line(SMALL_SIZE * 1.6, || {
+                            cx.blocks_at(
+                                view().flex_col().flex_1().gap(px(4.0)),
+                                &note.children,
+                                &key,
+                                false,
+                                starts
+                                    .as_ref()
+                                    .and_then(|starts| starts.get(index))
+                                    .map_or(&[], Vec::as_slice),
+                            )
+                        }))
+                }),
+            ))
         }))
 }
 
@@ -463,6 +498,8 @@ struct Cx {
     classes: TextViewClasses,
     styles: TextViewStyles,
     selectable: bool,
+    source: Option<TextViewSource>,
+    position: std::cell::Cell<usize>,
     code_scroll_indicator: bool,
     table_scrollbar: bool,
     caret: Option<Slot>,
@@ -504,6 +541,8 @@ impl Cx {
             classes: props.classes.get(),
             styles: props.styles.get(),
             selectable: props.selectable.get(),
+            source: None,
+            position: std::cell::Cell::new(0),
             code_scroll_indicator: props.code_block_scrollbar.get(),
             table_scrollbar: props.table_scrollbar.get(),
             caret: props.streaming_caret.get(),
@@ -590,6 +629,44 @@ impl Cx {
         }
     }
 
+    fn at<R>(&self, position: usize, render: impl FnOnce() -> R) -> R {
+        let previous = self.position.replace(position);
+        let rendered = render();
+        self.position.set(previous);
+        rendered
+    }
+
+    fn without_source(&self) -> Self {
+        let mut cx = self.clone();
+        cx.source = None;
+        cx
+    }
+
+    fn source_slice(&self, len: usize) -> Option<TextViewSource> {
+        let start = self.position.get();
+        self.source.as_ref()?.slice(start..start + len)
+    }
+
+    fn tag(&self, text: Text, mounted: &str, mapped: std::ops::Range<usize>) -> Text {
+        if let Some(source) = self.source_slice(mapped.len()) {
+            source.tag(text, mounted, mapped)
+        } else {
+            text
+        }
+    }
+
+    fn source_text(&self, value: &str) -> Text {
+        self.tag(text(value.to_owned()), value, 0..value.len())
+    }
+
+    fn decoration(&self, text: Text) -> Text {
+        if let Some(source) = &self.source {
+            source.decoration(text)
+        } else {
+            text
+        }
+    }
+
     /// A text of the block's inline content, selectable when asked.
     fn paragraph(&self, content: &[Inline], key: &str, tail: bool) -> Text {
         let el = text("")
@@ -615,6 +692,31 @@ impl Cx {
         blocks: &[Block],
         key: &str,
         tail: bool,
+        separator: &str,
+    ) -> E {
+        let mut start = self.position.get();
+        let positions = if self.source.is_some() {
+            blocks
+                .iter()
+                .map(|block| {
+                    let at = start;
+                    start += block.plain_text().len() + separator.len();
+                    at
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.blocks_at(column, blocks, key, tail, &positions)
+    }
+
+    fn blocks_at<E: ParentElement + Styled>(
+        &self,
+        column: E,
+        blocks: &[Block],
+        key: &str,
+        tail: bool,
+        positions: &[usize],
     ) -> E {
         // A terminal draws nothing for a rule (the blank row between the
         // blocks around it is the break) nor for a paragraph of images
@@ -628,7 +730,9 @@ impl Cx {
         let n = shown.len();
         column.children(shown.iter().enumerate().map(|(at, &(i, b))| {
             let before = Before::of(shown_before(shown[..at].iter().map(|(_, b)| *b)));
-            self.block(b, &format!("{key}.{i}"), tail && at + 1 == n, before)
+            self.at(positions.get(i).copied().unwrap_or_default(), || {
+                self.block(b, &format!("{key}.{i}"), tail && at + 1 == n, before)
+            })
         }))
     }
 
@@ -720,6 +824,7 @@ impl Cx {
                         children,
                         key,
                         tail,
+                        "\n\n",
                     )),
                     false => self.blocks(
                         column
@@ -730,6 +835,7 @@ impl Cx {
                         children,
                         key,
                         tail,
+                        "\n\n",
                     ),
                 };
                 self.part(quote, Part::Blockquote).into_element()
@@ -746,15 +852,17 @@ impl Cx {
             } => self.list(*ordered, *start, *loose, items, key, tail),
             Block::CodeBlock(code) => self.code_block(code, key, tail),
             Block::Math { tex } => match &self.render_math {
-                Some(render) => render
-                    .render(
-                        format!("math:{key}"),
-                        TextViewMath {
-                            tex: tex.clone().into(),
-                            display: true,
-                        },
-                    )
-                    .into_element(),
+                Some(render) => TextViewSource::during(self.source_slice(tex.len()), || {
+                    render
+                        .render(
+                            format!("math:{key}"),
+                            TextViewMath {
+                                tex: tex.clone().into(),
+                                display: true,
+                            },
+                        )
+                        .into_element()
+                }),
                 // A terminal's as text in a band as a code block's.
                 None if is_terminal() => self
                     .part(
@@ -797,7 +905,7 @@ impl Cx {
                             .border_color(move || theme().border)
                             .bg(move || theme().muted)
                             .child(
-                                text(tex.clone())
+                                self.source_text(tex)
                                     .font_family(mono_font)
                                     .text_size(px(CODE_SIZE))
                                     .line_height(px(CODE_SIZE * CODE_LINE))
@@ -841,7 +949,7 @@ impl Cx {
             _ => theme().muted_foreground,
         };
         let heading = self.caret_after(
-            text(line)
+            self.source_text(&line)
                 .font_weight(FontWeight::BOLD)
                 .text_color(color)
                 .when(self.selectable, |t| t.select_text())
@@ -874,7 +982,17 @@ impl Cx {
         // A terminal's numbers right-aligned to the widest, so the items'
         // content stays in line.
         let digits = (start as usize + n.saturating_sub(1)).to_string().len();
+        let mut position = self.position.get();
         let rows = items.iter().enumerate().map(|(i, item)| {
+            let at = position;
+            if self.source.is_some() {
+                position += item
+                    .children
+                    .iter()
+                    .map(|block| block.plain_text().len() + 1)
+                    .sum::<usize>()
+                    + usize::from(item.children.is_empty());
+            }
             let key = format!("{key}.{i}");
             let marker = match item.checked {
                 // A ballot box and a space before the content.
@@ -885,7 +1003,8 @@ impl Cx {
                     }
                     // A ballot box, as a Markdown reader in a terminal
                     // shows `[ ]` and `[x]`: checked in the accent.
-                    let marker = text(if checked { "☑ " } else { "☐ " })
+                    let marker = self
+                        .decoration(text(if checked { "☑ " } else { "☐ " }))
                         .flex_none()
                         .text_color(move || match checked {
                             true => AdaptiveColor::from(crate::terminal::ACCENT),
@@ -908,7 +1027,8 @@ impl Cx {
                     } else {
                         format!("{} ", bullet(depth))
                     };
-                    let marker = text(marker)
+                    let marker = self
+                        .decoration(text(marker))
                         .flex_none()
                         .text_color(move || theme().muted_foreground);
                     self.part(marker, Part::ListMarker).into_element()
@@ -941,7 +1061,7 @@ impl Cx {
                             .bg(move || theme().primary)
                             .border_color(move || theme().primary)
                             .child(
-                                text("✓")
+                                self.decoration(text("✓"))
                                     .text_size(px(11.0))
                                     .line_height(px(13.0))
                                     .font_weight(FontWeight::BOLD)
@@ -961,7 +1081,8 @@ impl Cx {
                     // In the indent before the content, its end against
                     // it, as a browser places it: wider numbers reach
                     // further left and the content stays in line.
-                    let marker = text(marker)
+                    let marker = self
+                        .decoration(text(marker))
                         .absolute()
                         .top(px(0.0))
                         .right(relative(1.0))
@@ -992,7 +1113,9 @@ impl Cx {
                     v.ps(px(LIST_INDENT))
                 }
             });
-            let content = self.blocks(content, &item.children, &key, tail && i + 1 == n);
+            let content = self.at(at, || {
+                self.blocks(content, &item.children, &key, tail && i + 1 == n, "\n")
+            });
             // Before the content when a box, inside it (placed over the
             // indent) when a bullet or a number.
             // In a terminal the marker is text before the content, always.
@@ -1032,7 +1155,8 @@ impl Cx {
             // and no rows: its icon in its color, its text right after.
             // Where a terminal shows no bands (16 colors, none), its line
             // on the left in its color instead, where a quote's bar is.
-            let icon = text(glyph)
+            let icon = self
+                .decoration(text(glyph))
                 .flex_none()
                 .font_weight(FontWeight::BOLD)
                 .text_color(tint);
@@ -1050,6 +1174,7 @@ impl Cx {
                     children,
                     key,
                     tail,
+                    "\n\n",
                 ));
             return view()
                 .flex_row()
@@ -1066,7 +1191,7 @@ impl Cx {
             .items_center()
             .justify_center()
             .child(
-                text(glyph)
+                self.decoration(text(glyph))
                     .text_size(px(10.0))
                     .line_height(px(12.0))
                     .font_weight(FontWeight::BOLD)
@@ -1084,15 +1209,20 @@ impl Cx {
             .bg(move || tint().opacity(0.08));
         self.parts(row, &[Part::Blockquote, Part::Alert, part])
             .child(self.part(icon, Part::AlertIcon))
-            .child(self.blocks(column, children, key, tail))
+            .child(self.blocks(column, children, key, tail, "\n\n"))
             .into_element()
     }
 
     fn code_block(&self, code: &CodeBlock, key: &str, tail: bool) -> AnyElement {
         if let Some(render) = &self.render_code_block {
-            return render
-                .render(format!("code:{key}"), code.clone())
-                .into_element();
+            return TextViewSource::during(
+                self.source_slice(code.code.trim_end_matches('\n').len()),
+                || {
+                    render
+                        .render(format!("code:{key}"), code.clone())
+                        .into_element()
+                },
+            );
         }
         if is_terminal() {
             return self.terminal_code_block(code, tail);
@@ -1127,7 +1257,7 @@ impl Cx {
         // the built-in one (which may color the code a moment after it
         // shows), else plain.
         let body = match annotated(code) {
-            Some(content) => self.span(content, key),
+            Some(content) => text("").children(self.without_source().inlines(content, key)),
             None => match &self.highlighter {
                 Some(h) => text("").children(h.spans(code)),
                 None => match super::highlight::built_in(code) {
@@ -1140,7 +1270,8 @@ impl Cx {
         // scrolls to the edges, and the scroll bar sits in the bottom
         // padding rather than over the last line.
         let body = self.caret_after(
-            body.font_family(mono_font)
+            self.tag(body, &code.code, 0..code.code.trim_end_matches('\n').len())
+                .font_family(mono_font)
                 .px(px(16.0))
                 .py(px(14.0))
                 .when(self.selectable, |t| t.select_text()),
@@ -1187,7 +1318,8 @@ impl Cx {
             },
         };
         let body = self.caret_after(
-            body.font_family(mono_font)
+            self.tag(body, &code.code, 0..code.code.trim_end_matches('\n').len())
+                .font_family(mono_font)
                 .when(self.selectable, |t| t.select_text()),
             tail,
         );
@@ -1249,15 +1381,22 @@ impl Cx {
         let room = signal(0usize);
         let widths = computed(move || fit_columns(&natural, room.get()));
         let ruled = |ends: [char; 3]| {
-            text(move || widths.with(|widths| SharedString::from(table_rule(widths, ends))))
-                .number_of_lines(1u32)
-                .text_color(move || theme().border)
-                .into_element()
+            self.decoration(text(move || {
+                widths.with(|widths| SharedString::from(table_rule(widths, ends)))
+            }))
+            .number_of_lines(1u32)
+            .text_color(move || theme().border)
+            .into_element()
         };
-        let bar = |glyph: &'static str| text(glyph).flex_none().text_color(move || theme().border);
+        let bar = |glyph: &'static str| {
+            self.decoration(text(glyph))
+                .flex_none()
+                .text_color(move || theme().border)
+        };
         let last_row = table.rows.len();
         let mut lines = vec![ruled(['┌', '┬', '┐'])];
         let rows = std::iter::once(&table.head).chain(&table.rows);
+        let mut position = self.position.get();
         for (r, cells) in rows.enumerate() {
             let head = r == 0;
             let row_parts: &[Part] = if head {
@@ -1272,17 +1411,23 @@ impl Cx {
             };
             let mut placed = Vec::new();
             let mut col = 0;
-            for cell in cells.iter() {
+            for (i, cell) in cells.iter().enumerate() {
+                position += usize::from(i > 0);
+                let at = position;
+                if self.source.is_some() {
+                    position += inline_len(&cell.content);
+                }
                 if col >= columns {
-                    break;
+                    continue;
                 }
                 let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
+                placed.push((col, span, cell.content.as_slice(), at));
                 col += span;
             }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
+            position += 1;
+            placed.extend((col..columns).map(|c| (c, 1, &[][..], position)));
             let mut row = view().flex_row().child(bar("│ "));
-            for (n, (c, span, content)) in placed.into_iter().enumerate() {
+            for (n, (c, span, content, at)) in placed.into_iter().enumerate() {
                 if n > 0 {
                     row = row.child(bar(" │ "));
                 }
@@ -1292,7 +1437,7 @@ impl Cx {
                 let cells = move || {
                     widths.with(|widths| widths[c..c + span].iter().sum::<usize>() + 3 * (span - 1))
                 };
-                let t = self.paragraph(content, &key, end);
+                let t = self.at(at, || self.paragraph(content, &key, end));
                 let t = match align(c) {
                     ColumnAlign::Center => t.text_center(),
                     ColumnAlign::Right => t.text_right(),
@@ -1424,6 +1569,7 @@ impl Cx {
             .join(" ");
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
         let rows = std::iter::once(&table.head).chain(&table.rows);
+        let mut position = self.position.get();
         for (r, cells) in rows.enumerate() {
             let head = r == 0;
             let line = i16::try_from(r + 1).unwrap_or(i16::MAX);
@@ -1447,16 +1593,22 @@ impl Cx {
             // cell covers (a short row) are empty cells.
             let mut placed = Vec::new();
             let mut col = 0;
-            for cell in cells.iter() {
+            for (i, cell) in cells.iter().enumerate() {
+                position += usize::from(i > 0);
+                let at = position;
+                if self.source.is_some() {
+                    position += inline_len(&cell.content);
+                }
                 if col >= columns {
-                    break;
+                    continue;
                 }
                 let span = cell.span().min(columns - col);
-                placed.push((col, span, cell.content.as_slice()));
+                placed.push((col, span, cell.content.as_slice(), at));
                 col += span;
             }
-            placed.extend((col..columns).map(|c| (c, 1, &[][..])));
-            grid.extend(placed.into_iter().map(|(c, span, content)| {
+            position += 1;
+            placed.extend((col..columns).map(|c| (c, 1, &[][..], position)));
+            grid.extend(placed.into_iter().map(|(c, span, content, at)| {
                 let end = tail && r == last_row && c + span == columns;
                 let key = format!("{key}.{r}.{c}");
                 let t = match only_images(content) {
@@ -1470,7 +1622,7 @@ impl Cx {
                         .into_element()
                     }
                     None => {
-                        let t = self.paragraph(content, &key, end);
+                        let t = self.at(at, || self.paragraph(content, &key, end));
                         match align(c) {
                             ColumnAlign::Center => t.text_center(),
                             ColumnAlign::Right => t.text_right(),
@@ -1534,13 +1686,16 @@ impl Cx {
     fn details(
         &self,
         open: bool,
-        summary: &[Inline],
+        summary_content: &[Inline],
         children: &[Block],
         key: &str,
         tail: bool,
     ) -> AnyElement {
         let shown = signal(open);
-        let marker = text(move || SharedString::from(if shown.get() { "▾ " } else { "▸ " }))
+        let marker = self
+            .decoration(text(move || {
+                SharedString::from(if shown.get() { "▾ " } else { "▸ " })
+            }))
             .text_color(move || theme().muted_foreground);
         let summary = self.part(
             view()
@@ -1552,14 +1707,33 @@ impl Cx {
                 })
                 .on_press(move || shown.set(!shown.get()))
                 .child(self.part(marker, Part::SummaryMarker))
-                .child(self.paragraph(summary, &format!("{key}.s"), false).flex_1()),
+                .child(
+                    self.paragraph(summary_content, &format!("{key}.s"), false)
+                        .flex_1(),
+                ),
             Part::Summary,
         );
         // The content is made each time it opens.
         let cx = self.clone();
+        let at = self.position.get()
+            + if self.source.is_some() {
+                inline_len(summary_content) + 2
+            } else {
+                0
+            };
         let children = children.to_vec();
         let key = key.to_owned();
-        let body = move || cx.blocks(view().flex_col().gap(px(BLOCK_GAP)), &children, &key, tail);
+        let body = move || {
+            cx.at(at, || {
+                cx.blocks(
+                    view().flex_col().gap(px(BLOCK_GAP)),
+                    &children,
+                    &key,
+                    tail,
+                    "\n\n",
+                )
+            })
+        };
         self.part(view().flex_col().gap(px(ITEM_GAP * 2.0)), Part::Details)
             .child(summary)
             .child(when(move || shown.get(), body))
@@ -1567,27 +1741,40 @@ impl Cx {
     }
 
     fn custom_block(&self, node: &CustomNode, key: &str, tail: bool) -> AnyElement {
-        if let Some(el) = self.plugins.render(node) {
+        let source = self
+            .source
+            .as_ref()
+            .and_then(|_| self.source_slice(node.plain_text_len()));
+        if let Some(el) = TextViewSource::during(source.clone(), || self.plugins.render(node)) {
             return el;
         }
         if let Some(render) = &self.render_custom {
-            return render
-                .render(format!("custom:{key}"), node.clone())
-                .into_element();
+            return TextViewSource::during(source, || {
+                render
+                    .render(format!("custom:{key}"), node.clone())
+                    .into_element()
+            });
         }
         let el = if !node.children.is_empty() {
-            self.blocks(
+            let cx = if node.content.is_empty() {
+                self.clone()
+            } else {
+                self.without_source()
+            };
+            cx.blocks(
                 view().flex_col().gap(px(BLOCK_GAP)),
                 &node.children,
                 key,
                 tail,
+                "\n\n",
             )
             .into_element()
         } else if !node.content.is_empty() {
             self.paragraph(&node.content, key, tail).into_element()
         } else {
             self.caret_after(
-                text(node.text.clone()).when(self.selectable, |t| t.select_text()),
+                self.source_text(&node.text)
+                    .when(self.selectable, |t| t.select_text()),
                 tail,
             )
             .into_element()
@@ -1598,10 +1785,17 @@ impl Cx {
 
     /// The spans of `content`.
     fn inlines(&self, content: &[Inline], key: &str) -> Vec<AnyElement> {
+        let mut position = self.position.get();
         content
             .iter()
             .enumerate()
-            .map(|(i, inline)| self.inline(inline, &format!("{key}.{i}")))
+            .map(|(i, inline)| {
+                let at = position;
+                if self.source.is_some() {
+                    position += inline.plain_text().len();
+                }
+                self.at(at, || self.inline(inline, &format!("{key}.{i}")))
+            })
             .collect()
     }
 
@@ -1611,7 +1805,7 @@ impl Cx {
 
     fn inline(&self, inline: &Inline, key: &str) -> AnyElement {
         match inline {
-            Inline::Text { text: t } => text(t.clone()).into_element(),
+            Inline::Text { text: t } => self.source_text(t).into_element(),
             Inline::Strong { content } => self
                 .part(
                     self.span(content, key).font_weight(FontWeight::SEMIBOLD),
@@ -1660,10 +1854,10 @@ impl Cx {
                 .part(self.span(content, key).text_size(px(13.0)), Part::Small)
                 .into_element(),
             Inline::Code { code } => self
-                .part(code_span(text(code.clone())), Part::Code)
+                .part(code_span(self.source_text(code)), Part::Code)
                 .into_element(),
             Inline::Keyboard { text: keys } => self
-                .part(code_span(text(keys.clone())), Part::Keyboard)
+                .part(code_span(self.source_text(keys)), Part::Keyboard)
                 .into_element(),
             Inline::Link {
                 url,
@@ -1707,15 +1901,17 @@ impl Cx {
                 self.image(image, link, ImageFlow::Inline(self.line.get()), key)
             }
             Inline::Math { tex } => match &self.render_math {
-                Some(render) => render
-                    .render(
-                        format!("math:{key}"),
-                        TextViewMath {
-                            tex: tex.clone().into(),
-                            display: false,
-                        },
-                    )
-                    .into_element(),
+                Some(render) => TextViewSource::during(self.source_slice(tex.len()), || {
+                    render
+                        .render(
+                            format!("math:{key}"),
+                            TextViewMath {
+                                tex: tex.clone().into(),
+                                display: false,
+                            },
+                        )
+                        .into_element()
+                }),
                 // A terminal reads the formula as text (`16.7 ms`), not
                 // its source.
                 None if is_terminal() => self
@@ -1734,11 +1930,11 @@ impl Cx {
                         )
                         .into_element(),
                     None => self
-                        .part(code_span(text(tex.clone())), Part::Math)
+                        .part(code_span(self.source_text(tex)), Part::Math)
                         .into_element(),
                 },
             },
-            Inline::Break => text("\n").into_element(),
+            Inline::Break => self.source_text("\n").into_element(),
             Inline::FootnoteReference { label, index } => {
                 let scope = self.scope;
                 let url = SharedString::from(format!("#footnote-{label}"));
@@ -1749,31 +1945,45 @@ impl Cx {
                     false => index.to_string(),
                 };
                 self.part(
-                    text(number)
-                        .text_size(rems(0.75))
-                        .text_color(move || theme().primary)
-                        .role(AccessibilityRole::Link)
-                        .on_press(move |press: &PressEvent| {
-                            scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
-                                url: url.clone(),
-                                modifiers: press.modifiers,
-                            }))
-                        }),
+                    self.at(self.position.get() + usize::from(!is_terminal()), || {
+                        self.source_text(&number)
+                    })
+                    .text_size(rems(0.75))
+                    .text_color(move || theme().primary)
+                    .role(AccessibilityRole::Link)
+                    .on_press(move |press: &PressEvent| {
+                        scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
+                            url: url.clone(),
+                            modifiers: press.modifiers,
+                        }))
+                    }),
                     Part::FootnoteReference,
                 )
                 .into_element()
             }
             Inline::Custom(node) => {
-                if let Some(el) = self.plugins.render(node) {
+                let source = self
+                    .source
+                    .as_ref()
+                    .and_then(|_| self.source_slice(node.plain_text_len()));
+                if let Some(el) =
+                    TextViewSource::during(source.clone(), || self.plugins.render(node))
+                {
                     return el;
                 }
                 if let Some(render) = &self.render_custom {
-                    return render
-                        .render(format!("custom:{key}"), node.clone())
-                        .into_element();
+                    return TextViewSource::during(source, || {
+                        render
+                            .render(format!("custom:{key}"), node.clone())
+                            .into_element()
+                    });
                 }
                 let el = if node.content.is_empty() {
-                    text(node.text.clone())
+                    if node.children.is_empty() {
+                        self.source_text(&node.text)
+                    } else {
+                        text(node.text.clone())
+                    }
                 } else {
                     self.span(&node.content, key)
                 };
@@ -2463,6 +2673,12 @@ fn ink_on(bg: Hsla) -> Hsla {
 /// A code block's annotated `content`, when it has one whose plain text is
 /// its `code` (what copying takes): other content would show one text and
 /// copy another, so it is ignored with a warning.
+fn inline_len(content: &[Inline]) -> usize {
+    let mut value = String::new();
+    super::document::inline_text(content, &mut value);
+    value.len()
+}
+
 fn annotated(code: &CodeBlock) -> Option<&[Inline]> {
     if code.content.is_empty() {
         return None;

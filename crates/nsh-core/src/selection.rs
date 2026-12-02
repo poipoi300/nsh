@@ -51,6 +51,68 @@ impl TextPosition {
     }
 }
 
+/// The origin of text a document renderer mounts. Offsets are UTF-8 bytes
+/// in the document identified by `document`. A decoration has no offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextSource {
+    /// The renderer's identifier for this version of the document.
+    pub document: u64,
+    /// The source byte offset of the span's first character.
+    pub offset: Option<usize>,
+}
+
+/// A renderer's source tag, verified against the flattened text before
+/// adding any source spans or painting a source highlight.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSourceTag {
+    pub source: TextSource,
+    pub mounted: Option<std::sync::Arc<str>>,
+    pub mapped: Range<usize>,
+    pub highlight: Option<(Range<usize>, crate::Color)>,
+}
+
+/// A selected portion of a source-tagged mounted span.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextSourceFragment {
+    /// Its source position (or the origin of a decoration).
+    pub source: TextSource,
+    /// The selected text of this fragment as mounted.
+    pub text: String,
+}
+
+/// A source fragment and its exact position in a mounted text node.
+#[doc(hidden)]
+pub struct MountedTextSource {
+    pub node: crate::NodeId,
+    pub range: Range<u32>,
+    pub fragment: TextSourceFragment,
+}
+
+pub(crate) struct SelectionRun {
+    pub node: crate::NodeId,
+    pub revision: u32,
+    pub range: Range<u32>,
+}
+
+pub(crate) fn selection_runs(encoded: &str) -> Option<Vec<SelectionRun>> {
+    encoded
+        .split_terminator(';')
+        .map(|part| {
+            let (id, range) = part.split_once(':')?;
+            let (node, revision) = id.split_once('@')?;
+            let (from, to) = range.split_once('-')?;
+            let from = from.parse().ok()?;
+            let to = to.parse().ok()?;
+            (from < to).then_some(SelectionRun {
+                node: node.parse().ok()?,
+                revision: revision.parse().ok()?,
+                range: from..to,
+            })
+        })
+        .collect()
+}
+
 /// What a backend knows of the texts of one selectable view, in document
 /// order (the area's subtree, depth first): their content, where they are
 /// and which character is where. Coordinates are the area's (its top left
@@ -94,6 +156,12 @@ pub trait SelectionTexts {
     /// are then only clamped.
     fn key(&self, i: usize) -> u64 {
         i as u64
+    }
+
+    /// Revision of the mounted text, for selection events with source ranges.
+    #[doc(hidden)]
+    fn selection_revision(&self, _i: usize) -> u32 {
+        0
     }
 
     /// Whether text `i` continues text `i - 1`: the next part of a long
@@ -389,6 +457,25 @@ impl SelectionModel {
                 (from < to).then_some((i, from..to))
             })
             .collect()
+    }
+
+    /// Encodes the selected node IDs and UTF-16 ranges for the platform's
+    /// selection event. The core resolves them against the mounted spans.
+    #[doc(hidden)]
+    pub fn selection_runs(&self, texts: &impl SelectionTexts) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for (index, range) in self.ranges(texts) {
+            let _ = write!(
+                out,
+                "{}@{}:{}-{};",
+                texts.key(index),
+                texts.selection_revision(index),
+                range.start,
+                range.end
+            );
+        }
+        out
     }
 
     /// The selected text, as a copy gives it: each text's selected part,
