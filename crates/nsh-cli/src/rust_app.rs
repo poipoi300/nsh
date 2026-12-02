@@ -684,6 +684,11 @@ pub(crate) struct RootConfig {
     /// The app's translations (`locales/`) as JSON, written to the
     /// workspace and compiled into the runners.
     translations: Option<PathBuf>,
+    /// `"helper"`: the path in the app's crate of a function the desktop
+    /// runners (`nsh package`) call first in `main`, before the window and
+    /// the single-instance check: an app that starts its own executable as
+    /// a helper process answers that start there and exits.
+    helper: Option<String>,
 }
 
 /// Whether `entry` is a Rust app's (`entry::resolve` gives its `nsh.json`
@@ -908,6 +913,13 @@ fn root_config(
     if !component.split("::").all(ident) {
         bail!("nsh.json: \"root\": {component:?} is not a Rust path (`App`, `shell::Gallery`)");
     }
+    let helper = match config.get("helper") {
+        None => None,
+        Some(serde_json::Value::String(path)) if path.split("::").all(ident) => Some(path.clone()),
+        Some(other) => {
+            bail!("nsh.json: \"helper\": {other} is not a Rust path to a function (`helper::run`)")
+        }
+    };
     let theme = match config.get("theme") {
         None => None,
         Some(serde_json::Value::String(file)) => Some(
@@ -1009,6 +1021,7 @@ fn root_config(
         window,
         capabilities,
         translations,
+        helper,
     })
 }
 
@@ -2100,6 +2113,11 @@ panic = \"abort\"
             ),
             None => (String::new(), String::new()),
         };
+        let helper = helper_call(
+            &self.crates.first().map(AppCrate::name).unwrap_or_default(),
+            root,
+            dir,
+        );
         write(
             &ws.join(dir).join("main.rs"),
             &format!(
@@ -2107,7 +2125,7 @@ panic = \"abort\"
                  //! components, on {lib}'s runner; no JS runtime.\n{subsystem}\n\
                  fn main(){ret} {{\n    \
                  #[cfg({os})]\n    {{\n        \
-                 {platform}::set_ui_sets({sets});{set_components}\n        \
+                 {helper}{platform}::set_ui_sets({sets});{set_components}\n        \
                  {lib}::run_rust(app_root()){tail}\n    }}\n    \
                  #[cfg(not({os}))]\n    {lib}::main(){tail}\n}}\n{}{components_fn}{}",
                 self.app_sets(&cfg),
@@ -3045,6 +3063,20 @@ impl RustApp {
     }
 }
 
+/// The call of the app's helper function (`nsh.json` `"helper"`) that starts
+/// `main` of the desktop runner `dir`, in the crate the generated code links as
+/// `krate`: before anything else, as a start of the app's own executable as a
+/// helper process answers there and exits. Nothing for the other runners:
+/// a phone has no process to start.
+fn helper_call(krate: &str, root: &RootConfig, dir: &str) -> String {
+    match &root.helper {
+        Some(helper) if matches!(dir, "rust-linux" | "rust-macos" | "rust-windows") => {
+            format!("{krate}::{helper}();\n        ")
+        }
+        _ => String::new(),
+    }
+}
+
 /// The platform (`#[native_components(<platform>)]`) whose native
 /// components the generated crate `dir` registers: the desktops' standalone
 /// backends and iOS (`windows-host`, `windows-app`, `rust-windows`,
@@ -3519,6 +3551,7 @@ mod tests {
                 window: None,
                 capabilities: None,
                 translations: None,
+                helper: None,
             };
             let app = app(&dir, &[(package, dir.join("native"))], Some(root));
             app.write_workspace().unwrap();
@@ -3779,6 +3812,7 @@ mod tests {
                 ),
                 capabilities: None,
                 translations: None,
+                helper: None,
             },
         );
         for line in [
@@ -3839,6 +3873,96 @@ mod tests {
     }
 
     #[test]
+    fn a_rust_apps_desktop_runners_start_with_its_helper_dispatch() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-helper-{}", std::process::id()));
+        let root = |helper: Option<&str>| super::RootConfig {
+            component: "App".into(),
+            theme: None,
+            appearance: None,
+            app_id: None,
+            status_bar: None,
+            url_schemes: Vec::new(),
+            window: None,
+            capabilities: None,
+            translations: None,
+            helper: helper.map(str::to_owned),
+        };
+        let make = app;
+        let app = make(
+            &dir,
+            &[("app-native", dir.join("native"))],
+            Some(root(Some("screens::run_helper_if_requested"))),
+        );
+        app.write_workspace().unwrap();
+        let read = |file: &str| std::fs::read_to_string(app.workspace.join(file)).unwrap();
+        for (dir, platform) in [
+            ("rust-linux", "nsh_platform_linux"),
+            ("rust-macos", "nsh_platform_macos"),
+            ("rust-windows", "nsh_platform_windows"),
+        ] {
+            let main = read(&format!("{dir}/main.rs"));
+            let helper = main
+                .find("app_app_native::screens::run_helper_if_requested();")
+                .unwrap_or_else(|| panic!("{dir} never starts with the helper:\n{main}"));
+            // Before the window, the sets and anything else: a helper start
+            // serves its requests and exits there.
+            let first = main
+                .find(&format!("{platform}::set_ui_sets"))
+                .expect("the sets");
+            assert!(helper < first, "{dir}:\n{main}");
+            assert_eq!(main.matches("run_helper_if_requested").count(), 1, "{main}");
+        }
+        // A phone has no process to start; the other runners are untouched.
+        for file in [
+            "rust-ios/main.rs",
+            "rust-android/lib.rs",
+            "rust-web/lib.rs",
+            "linux-host/main.rs",
+        ] {
+            assert!(!read(file).contains("run_helper_if_requested"), "{file}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // An app with no helper runs none.
+        let app = make(
+            &dir,
+            &[("app-native", dir.join("native"))],
+            Some(root(None)),
+        );
+        app.write_workspace().unwrap();
+        let main = std::fs::read_to_string(app.workspace.join("rust-linux/main.rs")).unwrap();
+        assert!(!main.contains("helper"), "{main}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_helper_of_a_rust_app_is_a_rust_path() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-helper-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.join("ws");
+        let config = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
+        let helper = |json: &str| super::root_config(&dir, &config(json), &ws);
+        assert_eq!(
+            helper(r#"{ "root": "App", "helper": "files::run" }"#)
+                .unwrap()
+                .helper
+                .as_deref(),
+            Some("files::run")
+        );
+        assert_eq!(helper(r#"{ "root": "App" }"#).unwrap().helper, None);
+        for bad in [
+            r#"{ "root": "App", "helper": "run it" }"#,
+            r#"{ "root": "App", "helper": "run()" }"#,
+            r#"{ "root": "App", "helper": "a::" }"#,
+            r#"{ "root": "App", "helper": "" }"#,
+            r#"{ "root": "App", "helper": 1 }"#,
+            r#"{ "root": "App", "helper": ["a"] }"#,
+        ] {
+            assert!(helper(bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_rust_app_gets_runners_without_js() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-runners-{}", std::process::id()));
         let app = app(
@@ -3854,6 +3978,7 @@ mod tests {
                 window: None,
                 capabilities: None,
                 translations: None,
+                helper: None,
             }),
         );
         app.write_workspace().unwrap();
@@ -4767,6 +4892,7 @@ panic = \"abort\"
                 window: None,
                 capabilities: None,
                 translations: None,
+                helper: None,
             }),
         );
         app.write_workspace().unwrap();
