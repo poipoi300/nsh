@@ -345,8 +345,12 @@ mod harden_tests {
     fn thread_cpu_time() -> std::time::Duration {
         #[cfg(target_os = "linux")]
         {
+            use std::convert::TryFrom;
             let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
-            std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+            std::time::Duration::new(
+                u64::try_from(now.tv_sec).unwrap_or(0),
+                u32::try_from(now.tv_nsec).unwrap_or(0),
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -361,7 +365,10 @@ mod harden_tests {
             .map(|_| {
                 let before = thread_cpu_time();
                 let _ = to_mdast(text, options);
-                (thread_cpu_time() - before).as_secs_f64()
+                thread_cpu_time()
+                    .checked_sub(before)
+                    .unwrap_or_default()
+                    .as_secs_f64()
             })
             .fold(f64::INFINITY, f64::min)
     }

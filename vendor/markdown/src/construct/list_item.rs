@@ -481,9 +481,10 @@ fn item_ends(events: &[Event]) -> Vec<usize> {
     let mut ends = exits.clone();
     for item in (0..exits.len()).rev() {
         let next = exits[item] + 1;
-        let follows = events
-            .get(next)
-            .is_some_and(|event| event.name == Name::ListItem && event.kind == Kind::Enter);
+        let follows = matches!(
+            events.get(next),
+            Some(event) if event.name == Name::ListItem && event.kind == Kind::Enter
+        );
         if follows {
             if let Ok(found) = enters.binary_search(&next) {
                 ends[item] = ends[found];
@@ -504,7 +505,8 @@ type List = (u8, usize, usize, usize);
 /// balance, and ends right before it (only spaces, tabs, line endings and
 /// block quote prefixes are between the two). Finding that list by looking at
 /// each list that is still open made a reply with a list item in the next one
-/// on every line (`- ```` repeated) cost the square of its size, and every one
+/// on every line (a list marker and a code fence, repeated) cost the square of
+/// its size, and every one
 /// of those looks at what comes after it. So lists are also kept by the place
 /// where the next item must start.
 #[derive(Default)]
