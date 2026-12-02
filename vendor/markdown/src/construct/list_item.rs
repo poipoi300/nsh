@@ -59,7 +59,7 @@
 //! [commonmark_block]: https://spec.commonmark.org/0.31/#phase-1-block-structure
 
 use crate::construct::partial_space_or_tab::space_or_tab_min_max;
-use crate::event::{Kind, Name};
+use crate::event::{Event, Kind, Name};
 use crate::resolve::Name as ResolveName;
 use crate::state::{Name as StateName, State};
 use crate::subtokenize::Subresult;
@@ -69,7 +69,7 @@ use crate::util::{
     skip,
     slice::{Position, Slice},
 };
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 /// Start of list item.
 ///
@@ -372,8 +372,10 @@ pub fn cont_filled(tokenizer: &mut Tokenizer) -> State {
 
 /// Find adjacent list items with the same marker.
 pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
-    let mut lists_wip: Vec<(u8, usize, usize, usize)> = vec![];
+    let mut lists_wip = Wip::default();
     let mut lists: Vec<(u8, usize, usize, usize)> = vec![];
+    let ends = item_ends(&tokenizer.events);
+    let mut item = 0;
     let mut index = 0;
     let mut balance = 0;
 
@@ -383,40 +385,18 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
         if event.name == Name::ListItem {
             if event.kind == Kind::Enter {
-                let end = skip::opt(&tokenizer.events, index, &[Name::ListItem]) - 1;
+                // Where the item, and any items right after it, end.
+                let end = ends[item];
+                item += 1;
                 let marker = skip::to(&tokenizer.events, index, &[Name::ListItemMarker]);
                 // Guaranteed to be a valid ASCII byte.
                 let marker = tokenizer.parse_state.bytes[tokenizer.events[marker].point.index];
                 let current = (marker, balance, index, end);
 
-                let mut list_index = lists_wip.len();
-                let mut matched = false;
-
-                while list_index > 0 {
-                    list_index -= 1;
-                    let previous = &lists_wip[list_index];
-                    let before = skip::opt(
-                        &tokenizer.events,
-                        previous.3 + 1,
-                        &[
-                            Name::SpaceOrTab,
-                            Name::LineEnding,
-                            Name::BlankLineEnding,
-                            Name::BlockQuotePrefix,
-                        ],
-                    );
-
-                    if previous.0 == current.0 && previous.1 == current.1 && before == current.2 {
-                        let previous_mut = &mut lists_wip[list_index];
-                        previous_mut.3 = current.3;
-                        lists.append(&mut lists_wip.split_off(list_index + 1));
-                        matched = true;
-                        break;
-                    }
-                }
+                let matched = lists_wip.merge(&tokenizer.events, current, &mut lists);
 
                 if !matched {
-                    let mut index = lists_wip.len();
+                    let mut index = lists_wip.lists.len();
                     let mut exit = None;
 
                     while index > 0 {
@@ -425,7 +405,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                         // If the current (new) item starts after where this
                         // item on the stack ends, we can remove it from the
                         // stack.
-                        if current.2 > lists_wip[index].3 {
+                        if current.2 > lists_wip.lists[index].3 {
                             exit = Some(index);
                         } else {
                             break;
@@ -433,10 +413,10 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
                     }
 
                     if let Some(exit) = exit {
-                        lists.append(&mut lists_wip.split_off(exit));
+                        lists_wip.drain(exit, &mut lists);
                     }
 
-                    lists_wip.push(current);
+                    lists_wip.push(&tokenizer.events, current);
                 }
 
                 balance += 1;
@@ -448,7 +428,7 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
         index += 1;
     }
 
-    lists.append(&mut lists_wip);
+    lists.append(&mut lists_wip.lists);
 
     // Inject events.
     let mut index = 0;
@@ -471,4 +451,135 @@ pub fn resolve(tokenizer: &mut Tokenizer) -> Option<Subresult> {
 
     tokenizer.map.consume(&mut tokenizer.events);
     None
+}
+
+/// For each list item, in the order the events enter them, the exit of the
+/// last item in the run of items that starts with it (items that follow each
+/// other directly): found for all items in one pass, because skipping over a
+/// nested item for every item that holds it costs the square of the depth.
+fn item_ends(events: &[Event]) -> Vec<usize> {
+    // The exit of each item, by the order the events enter them.
+    let mut exits: Vec<usize> = vec![];
+    // The items that are entered and not exited yet.
+    let mut open: Vec<usize> = vec![];
+    // Where each item is entered, to find the item a run goes on with.
+    let mut enters: Vec<usize> = vec![];
+
+    for (index, event) in events.iter().enumerate() {
+        if event.name == Name::ListItem {
+            if event.kind == Kind::Enter {
+                open.push(exits.len());
+                enters.push(index);
+                exits.push(index);
+            } else if let Some(item) = open.pop() {
+                exits[item] = index;
+            }
+        }
+    }
+
+    // A later item can only follow a run that starts earlier, so walk back.
+    let mut ends = exits.clone();
+    for item in (0..exits.len()).rev() {
+        let next = exits[item] + 1;
+        let follows = events
+            .get(next)
+            .is_some_and(|event| event.name == Name::ListItem && event.kind == Kind::Enter);
+        if follows {
+            if let Ok(found) = enters.binary_search(&next) {
+                ends[item] = ends[found];
+            }
+        }
+    }
+
+    ends
+}
+
+/// A list: its marker, its balance, where it starts and where it ends.
+type List = (u8, usize, usize, usize);
+
+/// Lists that may still grow, in the order they start, found by what an item
+/// that comes after them needs to match.
+///
+/// An item goes on with the nearest list that has its marker, is at its
+/// balance, and ends right before it (only spaces, tabs, line endings and
+/// block quote prefixes are between the two). Finding that list by looking at
+/// each list that is still open made a reply with a list item in the next one
+/// on every line (`- ```` repeated) cost the square of its size, and every one
+/// of those looks at what comes after it. So lists are also kept by the place
+/// where the next item must start.
+#[derive(Default)]
+struct Wip {
+    /// All the lists.
+    lists: Vec<List>,
+    /// Where the next item must start to go on with each list, by position.
+    nexts: Vec<usize>,
+    /// For each balance, marker and place where an item must start: the
+    /// positions in `lists` of the lists that it goes on with, the nearest
+    /// last.
+    by_next: BTreeMap<(usize, u8, usize), Vec<usize>>,
+}
+
+impl Wip {
+    fn push(&mut self, events: &[Event], list: List) {
+        let next = skip::opt(
+            events,
+            list.3 + 1,
+            &[
+                Name::SpaceOrTab,
+                Name::LineEnding,
+                Name::BlankLineEnding,
+                Name::BlockQuotePrefix,
+            ],
+        );
+        self.by_next
+            .entry((list.1, list.0, next))
+            .or_default()
+            .push(self.lists.len());
+        self.nexts.push(next);
+        self.lists.push(list);
+    }
+
+    /// Forget the nearest list.
+    fn pop(&mut self) -> Option<List> {
+        let list = self.lists.pop()?;
+        let next = self.nexts.pop()?;
+        let key = (list.1, list.0, next);
+        if let Some(positions) = self.by_next.get_mut(&key) {
+            // Positions only grow, so the nearest list is the last of its key.
+            positions.pop();
+            if positions.is_empty() {
+                self.by_next.remove(&key);
+            }
+        }
+        Some(list)
+    }
+
+    /// Move the lists from `from` on out of the work in progress, to `lists`.
+    fn drain(&mut self, from: usize, lists: &mut Vec<List>) {
+        let mut done = Vec::with_capacity(self.lists.len() - from);
+        while self.lists.len() > from {
+            done.extend(self.pop());
+        }
+        done.reverse();
+        lists.append(&mut done);
+    }
+
+    /// Let the nearest list that the item `current` goes on with take it, if
+    /// there is one; the lists after that one are done.
+    fn merge(&mut self, events: &[Event], current: List, lists: &mut Vec<List>) -> bool {
+        let Some(&position) = self
+            .by_next
+            .get(&(current.1, current.0, current.2))
+            .and_then(|positions| positions.last())
+        else {
+            return false;
+        };
+        self.drain(position + 1, lists);
+        if let Some(mut list) = self.pop() {
+            // It ends where the item does now.
+            list.3 = current.3;
+            self.push(events, list);
+        }
+        true
+    }
 }

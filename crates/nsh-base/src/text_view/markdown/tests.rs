@@ -1750,6 +1750,59 @@ fn deep_nesting_near_and_past_bound_survives_small_stack() {
     handle.join().expect("small-stack thread did not panic");
 }
 
+/// Emphasis, strikethrough and list items are matched through indexes instead of by looking at
+/// everything before them; the trees must stay those of upstream markdown 1.0.0.
+#[test]
+fn emphasis_and_list_matching_differential_matches_upstream() {
+    const EMPHASIS: &[&str] = &[
+        "*", "**", "***", "****", "_", "__", "___", "~", "~~", "~~~", "a", "a", "b", " ", " ", ".",
+        "!", "[", "]", "(u)", "![", "\n", "<b>", "</b>", "`", "\\", "中", "-", "|", "(", ")",
+        "\u{a0}", "*****", "_____", "~~~~~", "[a](b)", "[a][b]", "![a](b)", "\n\n",
+    ];
+    const LISTS: &[&str] = &[
+        "- ", "* ", "+ ", "1. ", "2) ", "\n", "\n", "  ", "   ", "    ", "> ", "```\n", "```", "a",
+        "b", "\n\n", "[ ] ", "[x] ", "|", "---", "\t", "# ", "<b>", "-",
+    ];
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    let mut checked = 0usize;
+    for tokens in [EMPHASIS, LISTS] {
+        for _ in 0..6_000 {
+            let cap = if next(4) == 0 { 60 } else { 16 };
+            let text: String = (0..=next(cap))
+                .map(|_| tokens[next(tokens.len())])
+                .collect();
+            for single_tilde in [true, false] {
+                let mut ours_options = markdown::ParseOptions::gfm();
+                ours_options.gfm_strikethrough_single_tilde = single_tilde;
+                let mut upstream_options = upstream_markdown::ParseOptions::gfm();
+                upstream_options.gfm_strikethrough_single_tilde = single_tilde;
+                // Upstream panics on a few list shapes, which the vendored copy fixes.
+                let upstream = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    upstream_markdown::to_mdast(&text, &upstream_options)
+                }));
+                let (Ok(Ok(upstream)), Ok(ours)) =
+                    (upstream, markdown::to_mdast(&text, &ours_options))
+                else {
+                    continue;
+                };
+                assert_eq!(
+                    format!("{ours:?}"),
+                    format!("{upstream:?}"),
+                    "AST mismatch for {text:?} with single_tilde={single_tilde}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 20_000, "only {checked} documents were comparable");
+}
+
 #[test]
 fn normal_markdown_differential_matches_upstream() {
     let corpus = [

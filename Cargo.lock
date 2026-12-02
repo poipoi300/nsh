@@ -4068,6 +4068,7 @@ name = "nsh-markdown"
 version = "1.0.0"
 dependencies = [
  "log",
+ "rustix",
  "serde",
  "unicode-id",
 ]

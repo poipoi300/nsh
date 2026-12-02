@@ -27,3 +27,7 @@
    - Implement iterative `Drop` and `ToString` for `mdast::Node`.
 7. **`src/lib.rs`**:
    - Crate-level clippy lint allows for upstream code under Rust 1.100 pedantic lints, plus hardening unit tests (`harden_tests`).
+8. **`src/construct/attention.rs`, `src/construct/list_item.rs`**:
+   - Match attention closers through ordered sets of the openers that can match them (by marker, parent event, size class and whether the opener can close) instead of walking back over every earlier sequence, and keep removed sequences in place instead of shifting the rest of the vector. A run of closers that cannot match (`a_ a_ a_`, `~~a~~~~a~~`) and a run of matches (`*a*a*a*`) were quadratic: `~~a~~` repeated to 128 KB took 28 s. The parent event stands in for the cloned `stack`, because two sequences have the same stack exactly when they share the innermost open event.
+   - Find the end of each list item run in one pass, and find the list a new item goes on with by balance, marker and the place the next item must start, instead of re-skipping the nested items after every candidate (`- ```` on every line: 2.6 s at 128 KB).
+   - `to_html` still computes `list_loose` once per list over the span of the list, so a reply of 21,000 nested lists (`- ```` repeated) costs the square of its size there; `to_mdast` stops at `MAX_TREE_DEPTH` before that matters, and callers that want HTML for untrusted input must parse with `to_mdast` first.

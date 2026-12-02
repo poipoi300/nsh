@@ -339,4 +339,70 @@ mod harden_tests {
             .expect("spawn fuzz thread");
         handle.join().expect("fuzz thread panicked");
     }
+
+    /// The CPU time the calling thread has used. Wall-clock bounds fail under load; this only
+    /// grows while the thread runs.
+    fn thread_cpu_time() -> std::time::Duration {
+        #[cfg(target_os = "linux")]
+        {
+            let now = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            std::time::Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed()
+        }
+    }
+
+    /// The least CPU time of three parses: other work on the machine only adds to a run.
+    fn parse_cost(text: &str, options: &ParseOptions) -> f64 {
+        (0..3)
+            .map(|_| {
+                let before = thread_cpu_time();
+                let _ = to_mdast(text, options);
+                (thread_cpu_time() - before).as_secs_f64()
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// Quadrupling the input must not much more than quadruple the cost; a quadratic parse
+    /// multiplies it by sixteen. The shapes repeat `unit` to about `bytes`.
+    fn assert_linear(unit: &str, bytes: usize, options: &ParseOptions) {
+        let small = unit.repeat(bytes / unit.len());
+        let large = unit.repeat(4 * bytes / unit.len());
+        let ratio = parse_cost(&large, options) / parse_cost(&small, options).max(1e-4);
+        assert!(
+            ratio < 9.0,
+            "4x {unit:?} ({} bytes) cost {ratio:.1}x the CPU time",
+            small.len()
+        );
+    }
+
+    #[test]
+    fn emphasis_matching_cost_grows_linearly() {
+        // Each of these made every closing sequence look back over every sequence before it,
+        // and every match shift all the sequences after it.
+        let options = ParseOptions::gfm();
+        for unit in [
+            "~~a~~", "~a~", "*a*", "_a_ ", "a_ ", "a~ ", "a* ", "*a_ ", "**a*b*", "~~a~ ",
+        ] {
+            assert_linear(unit, 8 * 1024, &options);
+        }
+        // Inside links the sequences have different parents, and the ones between a match are
+        // closed to later openers.
+        assert_linear("[*a*](u) ~b~ ", 8 * 1024, &options);
+        assert_linear("*a ", 8 * 1024, &options);
+    }
+
+    #[test]
+    fn list_item_merging_cost_grows_linearly() {
+        // An item that never ends before the next begins (a fenced code block holds the
+        // line) nests each list in the previous one: every item looked at every list that
+        // was still open, and skipped over every item after the one it looked at.
+        let options = ParseOptions::gfm();
+        for unit in ["- ```\n", "- ```\n+ ```\n", "1. ```\n", "- a\n- ```\n"] {
+            assert_linear(unit, 8 * 1024, &options);
+        }
+    }
 }
