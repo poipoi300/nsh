@@ -270,6 +270,12 @@ pub struct TokenizeState<'a> {
     /// Memoized EOF bits for `html_text` constructs that have already scanned
     /// to EOF without finding their closing delimiter in this tokenizer.
     pub html_text_eof_mask: u8,
+    /// Opening byte offset of the currently-scanned quoted attribute value in `html_text`.
+    pub html_text_quote_start: usize,
+    /// Smallest byte offset of an opening `"` in `html_text` that reached EOF unclosed.
+    pub html_text_double_quote_eof_at: usize,
+    /// Smallest byte offset of an opening `'` in `html_text` that reached EOF unclosed.
+    pub html_text_single_quote_eof_at: usize,
 }
 
 /// A tokenizer itself.
@@ -383,6 +389,9 @@ impl<'a> Tokenizer<'a> {
                 token_5: Name::Data,
                 token_6: Name::Data,
                 html_text_eof_mask: 0,
+                html_text_quote_start: 0,
+                html_text_double_quote_eof_at: usize::MAX,
+                html_text_single_quote_eof_at: usize::MAX,
             },
             map: EditMap::new(),
             interrupt: false,

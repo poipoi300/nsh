@@ -1778,6 +1778,12 @@ fn normal_markdown_differential_matches_upstream() {
         "<!-- a <!--->",
         "<? a ??>",
         "<![CDATA[ a ]]>",
+        // Unclosed-quote / overlapping-tag inline HTML cases (Round 3 Finding 4):
+        "\n<g Src=' S\n<g Src=' Srcg Src=' S-->rcdib9",
+        "\n<g Src=\" S\n<g Src=\" Srcg Src=\" S-->rcdib9",
+        "<a b='c <d e='f' g='h'>",
+        "<a b=\"c <d e=\"f\" g=\"h\">",
+        "<a b='unclosed <c d='also",
     ];
 
     let mut opts = markdown::ParseOptions::gfm();
@@ -1814,10 +1820,9 @@ fn normal_markdown_differential_matches_upstream() {
         matches!(
             quote_para.blocks.as_slice(),
             [Block::Paragraph { .. }, Block::Blockquote { children, .. }]
-                if matches!(children.as_slice(), [Block::List { items, .. }] if items.len() == 1)
-                || matches!(children.as_slice(), [Block::Paragraph { .. }])
+                if matches!(children.as_slice(), [Block::Paragraph { .. }])
         ),
-        "a\\n> -\\n> b must not split into two paragraphs, got: {quote_para:?}"
+        "a\\n> -\\n> b must produce a quote holding one paragraph, got: {quote_para:?}"
     );
 
     // Also test exact parity for blockquotes and lists up to MAX_DEPTH (32).
@@ -1879,6 +1884,12 @@ fn normal_markdown_differential_matches_upstream() {
         "Inline $x+1$ formula.",
         "[link](https://example.com)",
         "<b>bold</b>",
+        "<g a=' S",
+        "<g a=' x' b=' y>",
+        "<g a=\" S",
+        "<g a=\" x\" b=\" y>",
+        "<!-- open",
+        "<? open",
         "",
     ];
     let mut doc = String::new();
@@ -2034,6 +2045,60 @@ fn previously_quadratic_html_and_unclosed_shapes_stay_fast() {
             "{name} at 32 KiB took too long: {elapsed:?}"
         );
     }
+}
+
+#[test]
+fn nested_non_tag_html_shares_document_table_cell_budget() {
+    let cols = 256usize;
+    let body_rows = 63usize;
+    let chunk = format!(
+        "<US tech>\n{}\n{}\n{}\n",
+        "|a".repeat(cols),
+        "|-".repeat(cols),
+        "b\n".repeat(body_rows),
+    );
+    let mut input = String::new();
+    while input.len() + chunk.len() <= 131_000 {
+        input.push_str(&chunk);
+    }
+    let doc = Parser::new().markdown(&input);
+    fn count_table_cells(blocks: &[Block]) -> usize {
+        blocks
+            .iter()
+            .map(|b| match b {
+                Block::Table(t) => t.head.len() + t.rows.iter().map(Vec::len).sum::<usize>(),
+                Block::Blockquote { children, .. } | Block::Details { children, .. } => {
+                    count_table_cells(children)
+                }
+                Block::List { items, .. } => {
+                    items.iter().map(|i| count_table_cells(&i.children)).sum()
+                }
+                Block::Custom(node) => count_table_cells(&node.children),
+                _ => 0,
+            })
+            .sum()
+    }
+    let total_cells = count_table_cells(&doc.blocks);
+    assert!(
+        total_cells <= crate::text_view::common::MAX_DOCUMENT_TABLE_CELLS,
+        "nested non-tag HTML parses bypassed document table cell budget: {total_cells}"
+    );
+    assert!(doc.plain_text().contains("US tech"));
+}
+
+#[test]
+#[should_panic]
+fn parser_panic_is_not_swallowed_in_tests() {
+    // Known upstream MDX-only panic at `character_reference.rs:196` (MDX is never enabled
+    // by T3). In `cfg(test)`, `call_to_mdast` must re-raise instead of silently swallowing
+    // a parser panic that would abort wasm32.
+    let mdx_panic = "![C\0[x]  <img src=\"a.[\0&aolmg\">\n]";
+    let _ = Parser::new()
+        .options(MarkdownOptions {
+            mdx: true,
+            ..options()
+        })
+        .markdown(mdx_panic);
 }
 
 #[test]

@@ -49,10 +49,11 @@ const MAX_DEPTH: usize = 32;
 
 /// Markdown `source` read with `parser`'s options, extensions and plugins.
 pub(crate) fn parse(parser: &Parser, source: &str) -> Document {
-    parse_at(parser, source, 0)
+    let mut table_cells_used = 0;
+    parse_at(parser, source, 0, &mut table_cells_used)
 }
 
-fn parse_at(parser: &Parser, source: &str, depth: usize) -> Document {
+fn parse_at(parser: &Parser, source: &str, depth: usize, table_cells_used: &mut usize) -> Document {
     let mut source = if source.contains('\r') {
         Cow::Owned(source.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
@@ -107,11 +108,12 @@ fn parse_at(parser: &Parser, source: &str, depth: usize) -> Document {
         }
     }
 
-    let mut converter = Converter::new(parser, &trees, depth);
+    let mut converter = Converter::new(parser, &trees, depth, *table_cells_used);
     let mut blocks = Vec::new();
     let mut next = 0;
     converter.segments(&segments, &trees, &mut next, &mut blocks);
     let footnotes = converter.footnotes();
+    *table_cells_used = converter.table_cells_used;
     Document { blocks, footnotes }
 }
 
@@ -253,7 +255,18 @@ fn call_to_mdast(text: &str, opts: &ParseOptions) -> Result<Node, String> {
         })) {
             Ok(Ok(root)) => Ok(root),
             Ok(Err(err)) => Err(err.to_string()),
-            Err(_) => Err("markdown parser panicked".to_owned()),
+            Err(payload) => {
+                // Never hide a parser panic from native tests, since the same
+                // input aborts wasm32 (`panic = "abort"`).
+                #[cfg(test)]
+                std::panic::resume_unwind(payload);
+                #[cfg(not(test))]
+                {
+                    let _ = payload;
+                    log::error!(target: "js", "TextView: markdown parser panicked");
+                    Err("markdown parser panicked".to_owned())
+                }
+            }
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -384,7 +397,12 @@ struct Converter<'a> {
 }
 
 impl<'a> Converter<'a> {
-    fn new(parser: &'a Parser, trees: &'a [Tree<'a>], depth: usize) -> Self {
+    fn new(
+        parser: &'a Parser,
+        trees: &'a [Tree<'a>],
+        depth: usize,
+        table_cells_used: usize,
+    ) -> Self {
         let mut converter = Self {
             parser,
             source: "",
@@ -394,7 +412,7 @@ impl<'a> Converter<'a> {
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
             depth,
-            table_cells_used: 0,
+            table_cells_used,
         };
         for tree in trees {
             converter.collect(tree.source, &tree.root);
@@ -643,6 +661,7 @@ impl<'a> Converter<'a> {
                                 self.parser,
                                 &format!("\\{}", h.value.trim_start()),
                                 self.depth + 1,
+                                &mut self.table_cells_used,
                             )
                             .blocks,
                         );

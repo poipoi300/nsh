@@ -14,8 +14,9 @@
    - Rename the scheduled-for-deletion `Paragraph:Enter` (`events[exit + 3].name = Name::Data`) during setext underline merge so a subsequent setext underline cannot splice a heading inside a `Data` node (`"i\n-\n--\ne\n-"`).
 3. **`src/construct/html_text.rs` + `src/tokenizer.rs`**:
    - Reset `tokenizer.tokenize_state.size = 0` on `State::Nok` in `cdata_open_inside`, matching `html_flow.rs` (`"<![C&#;"`, `"<![CDATA\u{5e3}aaa&;"`).
-   - Memoize EOF-unclosed inline HTML constructs (`<!--`, `<?`, `<![CDATA[`, `<!A`, quoted attributes) via `TokenizeState::html_text_eof_mask` so repeated unclosed delimiters stay linear instead of O(N²).
+   - Memoize EOF-unclosed inline HTML constructs (`<!--`, `<?`, `<![CDATA[`, `<!A`) via `TokenizeState::html_text_eof_mask` and quoted attribute EOFs via minimum failed opening byte offset (`html_text_double_quote_eof_at` / `html_text_single_quote_eof_at`) so repeated unclosed delimiters stay linear without diverging from upstream on overlapping tags.
    - Clear `Tokenizer::column_start` when unclosed frontmatter fails at EOF (`frontmatter.rs` + `Tokenizer::clear_column_start`) so failed frontmatter backtracking (`"---\n\n- b"`, `"---\na\n- b"`) does not leave stale line-start entries that skip subsequent lines and corrupt `list_item::resolve`.
+   - Known out-of-scope upstream issue: MDX-only `util/character_reference.rs:196` (`bytes[value_end]` out-of-bounds when an MDX JSX attribute value ends in an unterminated `&name` at EOF); MDX is never enabled by T3.
 4. **`src/construct/partial_whitespace.rs`, `src/construct/gfm_autolink_literal.rs`, `src/construct/partial_data.rs`, `src/subtokenize.rs`**:
    - Do not rewrite linked `Name::Data` events (`link.is_some()`, which belong to `Content::String` subcontent such as link/image titles and destinations) during `Content::Text` whitespace/data/autolink-literal resolution (`"[x](u (- \n))"`, `"![](a (a@.a\n))"`, `"![](a (\na@.a))"`).
    - Fix `subtokenize::divide_events` to compute the shifted `next` link index from `child_index` rather than assuming `old_prev + 2`.

@@ -61,8 +61,6 @@ const COMMENT_NO_CLOSE: u8 = 1 << 0;
 const INSTRUCTION_NO_CLOSE: u8 = 1 << 1;
 const CDATA_NO_CLOSE: u8 = 1 << 2;
 const DECLARATION_NO_CLOSE: u8 = 1 << 3;
-const ATTR_DOUBLE_NO_CLOSE: u8 = 1 << 4;
-const ATTR_SINGLE_NO_CLOSE: u8 = 1 << 5;
 
 /// Start of HTML (text).
 ///
@@ -540,15 +538,17 @@ pub fn tag_open_attribute_value_before(tokenizer: &mut Tokenizer) -> State {
         }
         Some(b'"' | b'\'') => {
             let marker = tokenizer.current.unwrap();
-            let flag = if marker == b'"' {
-                ATTR_DOUBLE_NO_CLOSE
+            let start = tokenizer.point.index;
+            let eof_at = if marker == b'"' {
+                tokenizer.tokenize_state.html_text_double_quote_eof_at
             } else {
-                ATTR_SINGLE_NO_CLOSE
+                tokenizer.tokenize_state.html_text_single_quote_eof_at
             };
-            if tokenizer.tokenize_state.html_text_eof_mask & flag != 0 {
+            if start >= eof_at {
                 return State::Nok;
             }
             tokenizer.tokenize_state.marker = marker;
+            tokenizer.tokenize_state.html_text_quote_start = start;
             tokenizer.consume();
             State::Next(StateName::HtmlTextTagOpenAttributeValueQuoted)
         }
@@ -573,12 +573,18 @@ pub fn tag_open_attribute_value_quoted(tokenizer: &mut Tokenizer) -> State {
     } else {
         match tokenizer.current {
             None => {
-                let flag = if tokenizer.tokenize_state.marker == b'"' {
-                    ATTR_DOUBLE_NO_CLOSE
+                let start = tokenizer.tokenize_state.html_text_quote_start;
+                if tokenizer.tokenize_state.marker == b'"' {
+                    tokenizer.tokenize_state.html_text_double_quote_eof_at = tokenizer
+                        .tokenize_state
+                        .html_text_double_quote_eof_at
+                        .min(start);
                 } else {
-                    ATTR_SINGLE_NO_CLOSE
-                };
-                tokenizer.tokenize_state.html_text_eof_mask |= flag;
+                    tokenizer.tokenize_state.html_text_single_quote_eof_at = tokenizer
+                        .tokenize_state
+                        .html_text_single_quote_eof_at
+                        .min(start);
+                }
                 tokenizer.tokenize_state.marker = 0;
                 State::Nok
             }
