@@ -450,8 +450,10 @@ impl<M: TextEngine> Core<M> {
         runs: &str,
     ) -> Option<Vec<crate::selection::TextSourceFragment>> {
         let root = self.key(id).ok()?;
+        let runs = crate::selection::selection_runs(runs)?;
         let mut fragments = Vec::new();
-        for run in crate::selection::selection_runs(runs)? {
+        let mut attachments = Vec::new();
+        for run in &runs {
             let key = self.key(run.node).ok()?;
             if !self.is_ancestor(root, key) || self.hidden_for_selection(key) {
                 return None;
@@ -460,9 +462,61 @@ impl<M: TextEngine> Core<M> {
             if text.selection_revision != run.revision {
                 return None;
             }
-            fragments.extend(text.source_fragments(run.range)?);
+            let first = text
+                .attachments
+                .partition_point(|attachment| attachment.index < run.range.start);
+            let end = text
+                .attachments
+                .partition_point(|attachment| attachment.index < run.range.end);
+            let attached = &self.nodes[key as usize].attached;
+            if first < end {
+                attachments.extend_from_slice(attached.get(first..end)?);
+            }
+            fragments.extend(text.source_fragments(run.range.clone())?);
+        }
+        if attachments
+            .into_iter()
+            .any(|attachment| !self.selection_covers_attachment(attachment, &runs))
+        {
+            return None;
         }
         Some(fragments)
+    }
+
+    /// The parent text's U+FFFC contributes no copied text. A selection
+    /// across it can project to the source only if the attachment's own
+    /// selectable text was selected as well.
+    fn selection_covers_attachment(
+        &self,
+        id: NodeId,
+        runs: &[crate::selection::SelectionRun],
+    ) -> bool {
+        let Ok(root) = self.key(id) else {
+            return false;
+        };
+        let mut stack = vec![root];
+        while let Some(key) = stack.pop() {
+            if self.hidden_for_selection(key) {
+                continue;
+            }
+            if let Some(text) = self.selectable_text(key) {
+                let id = self.nodes[key as usize].id;
+                let mut selected = runs
+                    .iter()
+                    .filter(|run| run.node == id)
+                    .map(|run| &run.range)
+                    .collect::<Vec<_>>();
+                selected.sort_unstable_by_key(|range| range.start);
+                let selected_end = selected.iter().try_fold(0, |covered, range| {
+                    (range.start <= covered).then(|| covered.max(range.end))
+                });
+                if selected_end != Some(text.len_utf16()) {
+                    return false;
+                }
+            }
+            stack.extend(self.nodes[key as usize].children.iter().copied());
+        }
+        true
     }
 
     /// Completes a selectable view's `onSelectionChange` payload from its

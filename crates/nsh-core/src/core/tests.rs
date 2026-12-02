@@ -28711,6 +28711,120 @@ fn a_caret_is_located_in_the_root_view() {
     );
 }
 
+fn add_source_text(
+    c: &mut Core<FakeEngine>,
+    id: NodeId,
+    parent: NodeId,
+    text: &str,
+    style: &[(&str, StyleValue<'_>)],
+) {
+    use crate::selection::{TextSource, TextSourceTag};
+
+    add(c, id, Tag::Text, parent, style);
+    apply(
+        c,
+        vec![
+            Op::CreateText {
+                id: id + 1,
+                text: text.into(),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::SetProp {
+                id,
+                prop: Prop::TextSource(Some(TextSourceTag {
+                    source: TextSource {
+                        document: 1,
+                        offset: Some(0),
+                    },
+                    mounted: Some(text.into()),
+                    mapped: 0..text.len(),
+                    highlight: None,
+                })),
+            },
+        ],
+    );
+}
+
+fn selection_has_source_runs(
+    c: &Core<FakeEngine>,
+    scope: NodeId,
+    runs: &[(NodeId, std::ops::Range<u32>)],
+) -> bool {
+    use std::fmt::Write;
+
+    let mut encoded = String::new();
+    for (id, range) in runs {
+        let key = c.key(*id).unwrap();
+        let node = &c.nodes[key as usize];
+        let Some(LeafContext::Text(cx)) = c.layout.get_node_context(node.layout.unwrap()) else {
+            panic!("expected mounted text for {id}");
+        };
+        let revision = cx.laid_out.as_ref().unwrap().text.selection_revision;
+        write!(
+            &mut encoded,
+            "{id}@{revision}:{}-{};",
+            range.start, range.end
+        )
+        .unwrap();
+    }
+    let mut payload = EventPayload::Map(vec![("selectionRuns", PayloadValue::Str(encoded))]);
+    c.locate_selection(scope, &mut payload);
+    let EventPayload::Map(fields) = payload else {
+        panic!("selection payload");
+    };
+    fields.iter().any(|(key, _)| *key == "selectionSources")
+}
+
+#[test]
+fn selection_source_runs_belong_to_the_visible_scope() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 3, Tag::View, ROOT_ID, &[]);
+    add_source_text(&mut c, 4, 2, "witness", &[]);
+    add_source_text(&mut c, 6, 3, "witness", &[]);
+    add_source_text(
+        &mut c,
+        8,
+        2,
+        "witness",
+        &[("visibility", StyleValue::Str("hidden"))],
+    );
+    c.commit().unwrap();
+
+    for (id, valid) in [(4, true), (6, false), (8, false)] {
+        assert_eq!(
+            selection_has_source_runs(&c, 2, &[(id, 0..7)]),
+            valid,
+            "node {id}"
+        );
+    }
+}
+
+#[test]
+fn selection_source_runs_cover_the_inline_attachment_text() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 3, Tag::Text, 2, &[]);
+    add_source_text(&mut c, 4, 3, "left ", &[]);
+    add(&mut c, 6, Tag::View, 3, &[]);
+    add_source_text(&mut c, 7, 6, "chip", &[]);
+    add_source_text(&mut c, 9, 3, " right", &[]);
+    c.commit().unwrap();
+
+    assert!(selection_has_source_runs(&c, 2, &[(3, 6..12)]));
+    assert!(!selection_has_source_runs(&c, 2, &[(3, 0..12)]));
+    assert!(!selection_has_source_runs(&c, 2, &[(3, 0..12), (7, 0..2)]));
+    assert!(selection_has_source_runs(
+        &c,
+        2,
+        &[(3, 0..12), (7, 2..4), (7, 0..2)]
+    ));
+}
+
 fn touch_down(path: Vec<NodeId>) -> EventPayload {
     EventPayload::Touch(Box::new(crate::TouchEvent {
         phase: crate::TouchPhase::Start,
@@ -43241,8 +43355,10 @@ mod sandboxed_guests {
     use std::time::Duration;
 
     use super::{views::texts, *};
-    use crate::guest::{GuestChannelKind, GuestConfig};
-    use crate::prelude::*;
+    use crate::{
+        guest::{GuestChannelKind, GuestConfig},
+        prelude::*,
+    };
 
     thread_local! {
         static URL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };

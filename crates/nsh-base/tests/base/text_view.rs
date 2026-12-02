@@ -581,6 +581,11 @@ fn SourceOffsetsFixture() -> impl IntoElement {
                     };
                     view().child(source.tag(text, &node.text, 0..node.text.len()))
                 })
+                .render_math(|math: &nsh_base::text_view::TextViewMath| {
+                    let tex = math.tex.as_ref();
+                    let source = TextViewSource::rendering().unwrap();
+                    view().child(source.tag(text(math.tex.clone()), tex, 0..tex.len()))
+                })
                 .render_image(|_: &nsh_base::text_view::Image| view().size(px(16.))),
         )
         .child(
@@ -610,15 +615,15 @@ fn SourceOffsetsFixture() -> impl IntoElement {
 
 static MOUNT_OFFSETS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn mounted_source_offsets() -> Headless {
-    let _mount = MOUNT_OFFSETS.lock().unwrap();
+fn mounted_source_offsets() -> (std::sync::MutexGuard<'static, ()>, Headless) {
+    let mount = MOUNT_OFFSETS.lock().unwrap();
     let mut app = Headless::start(EngineConfig {
         viewport: size(px(1000.), px(1600.)),
         ..EngineConfig::new(Root::of::<SourceOffsetsFixture>())
     })
     .unwrap();
     app.first_render().unwrap();
-    app
+    (mount, app)
 }
 
 fn select_source_offset(app: &mut Headless, label: &str, range: std::ops::Range<u32>, stale: bool) {
@@ -659,7 +664,7 @@ fn select_source_offset(app: &mut Headless, label: &str, range: std::ops::Range<
 fn mounted_source_offsets_cover_document_constructs() {
     use nsh_base::text_view::{MarkdownOptions, Parser};
 
-    let mut app = mounted_source_offsets();
+    let (_mount, mut app) = mounted_source_offsets();
     let plain = Parser::new()
         .options(MarkdownOptions {
             math: true,
@@ -712,7 +717,7 @@ fn mounted_source_offsets_cover_document_constructs() {
 
 #[test]
 fn mounted_source_offsets_decline_stale_mismatched_or_invalid_positions() {
-    let mut app = mounted_source_offsets();
+    let (_mount, mut app) = mounted_source_offsets();
     for (label, range, stale) in [
         ("outer", 0..5, true),
         ("differentword", 9..13, false),
@@ -737,4 +742,72 @@ fn mounted_source_offsets_decline_stale_mismatched_or_invalid_positions() {
         .background
         .unwrap();
     assert_ne!(marked.color, original.color);
+}
+
+const DEFAULT_MATH_SOURCE: &str = r"Before $x + 1$ after math.
+
+$$
+\begin{nshInvalidEnvironment}
+$$";
+
+#[component]
+fn DefaultMathOffsetsFixture() -> impl IntoElement {
+    use nsh_base::text_view::{MarkdownOptions, Parser, TextViewSource};
+
+    let doc = Parser::new()
+        .options(MarkdownOptions {
+            math: true,
+            ..Default::default()
+        })
+        .markdown(DEFAULT_MATH_SOURCE);
+    let source = TextViewSource::new(doc.plain_text());
+    let result = signal(String::new());
+    view()
+        .test_id("offsets")
+        .selectable(true)
+        .on_text_selection_change({
+            let source = source.clone();
+            move |event: &nsh_core::element::TextSelectionEvent| {
+                result.set(source.selection_range(event).map_or_else(
+                    || "Selection declined".into(),
+                    |range| format!("Selection {}..{}", range.start, range.end),
+                ));
+            }
+        })
+        .child(
+            text_view()
+                .document(doc)
+                .source(Some(source))
+                .selectable(true),
+        )
+        .child(text(move || result.get()).select_none())
+}
+
+#[test]
+fn mounted_source_offsets_across_default_math() {
+    let _mount = MOUNT_OFFSETS.lock().unwrap();
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<DefaultMathOffsetsFixture>())).unwrap();
+    app.first_render().unwrap();
+    let outer = if cfg!(feature = "math") {
+        "Before \u{fffc} after math."
+    } else {
+        "Before x + 1 after math."
+    };
+    let after = outer.find("after math").unwrap();
+    let start = outer[..after].encode_utf16().count() as u32;
+    let end = outer.encode_utf16().count() as u32;
+    select_source_offset(&mut app, outer, 0..end, false);
+    if cfg!(feature = "math") {
+        assert!(app.shows("Selection declined"));
+    } else {
+        assert!(app.shows("Selection 0..24"));
+    }
+    select_source_offset(&mut app, outer, start..end, false);
+    assert!(app.shows("Selection 13..24"));
+
+    let invalid = r"\begin{nshInvalidEnvironment}";
+    let len = invalid.encode_utf16().count();
+    select_source_offset(&mut app, invalid, 0..len as u32, false);
+    assert!(app.shows(&format!("Selection 26..{}", 26 + len)));
 }

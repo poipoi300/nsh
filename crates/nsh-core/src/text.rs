@@ -802,7 +802,9 @@ impl AttributedText {
         let (start, a) = seek(&self.text, span.byte, span.range.start, range.start);
         let (end, b) = seek(&self.text, start, a, range.end);
         let first = self.spans.partition_point(|style| style.end <= range.start);
-        if a != range.start
+        // The caller starts inside this source span. Seeking stops before a
+        // split surrogate, so a boundary that cannot be reached is short.
+        if a < range.start
             || b != range.end
             || self.spans[first..]
                 .iter()
@@ -1992,6 +1994,73 @@ mod tests {
         assert_eq!(t.spans.len(), 2);
         assert_eq!((t.spans[0].start, t.spans[0].end), (0, 4));
         assert_eq!((t.spans[1].start, t.spans[1].end), (4, 5));
+    }
+
+    #[test]
+    fn source_fragments_decline_an_untagged_prefix() {
+        use crate::selection::{TextSource, TextSourceTag};
+
+        let mut attributed = AttributedText::default();
+        let style = ResolvedTextStyle::default();
+        attributed.push("left ", style);
+        attributed.push("right", style);
+        attributed.tag_source(
+            5,
+            5,
+            2,
+            &TextSourceTag {
+                source: TextSource {
+                    document: 1,
+                    offset: Some(0),
+                },
+                mounted: Some("right".into()),
+                mapped: 0..5,
+                highlight: None,
+            },
+        );
+        assert!(attributed.source_fragments(5..10).is_some());
+        assert!(attributed.source_fragments(0..10).is_none());
+    }
+
+    #[test]
+    fn source_fragments_decline_hidden_and_transformed_text() {
+        use crate::selection::{TextSource, TextSourceTag};
+
+        for (style, exact) in [
+            (ResolvedTextStyle::default(), true),
+            (
+                ResolvedTextStyle {
+                    hidden: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                ResolvedTextStyle {
+                    transform: TextTransform::Uppercase,
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            let mut attributed = AttributedText::default();
+            attributed.push("word", style);
+            attributed.tag_source(
+                0,
+                0,
+                2,
+                &TextSourceTag {
+                    source: TextSource {
+                        document: 1,
+                        offset: Some(0),
+                    },
+                    mounted: Some("word".into()),
+                    mapped: 0..4,
+                    highlight: None,
+                },
+            );
+            assert_eq!(attributed.source_fragments(0..4).is_some(), exact);
+        }
     }
 
     #[test]

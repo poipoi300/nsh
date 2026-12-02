@@ -194,17 +194,8 @@ impl TextViewSource {
     /// to this source slice. Prefixes and suffixes are decoration (for
     /// example the delimiters around a TeX fallback).
     pub fn tag(&self, text: Text, mounted: &str, mapped: Range<usize>) -> Text {
-        if mounted.get(mapped.clone()) != Some(self.plain_text()) {
+        let Some(tag) = self.checked_tag(mounted, mapped) else {
             return text;
-        }
-        let tag = TextSourceTag {
-            source: TextSource {
-                document: self.document,
-                offset: Some(self.bounds.start),
-            },
-            mounted: Some(mounted.into()),
-            mapped,
-            highlight: None,
         };
         let Some(highlight) = self.highlight else {
             return text.text_source(tag);
@@ -225,6 +216,21 @@ impl TextViewSource {
                 highlight,
                 ..tag.clone()
             }
+        })
+    }
+
+    fn checked_tag(&self, mounted: &str, mapped: Range<usize>) -> Option<TextSourceTag> {
+        if mounted.get(mapped.clone()) != Some(self.plain_text()) {
+            return None;
+        }
+        Some(TextSourceTag {
+            source: TextSource {
+                document: self.document,
+                offset: Some(self.bounds.start),
+            },
+            mounted: Some(mounted.into()),
+            mapped,
+            highlight: None,
         })
     }
 
@@ -268,6 +274,23 @@ mod tests {
         let mut event = TextSelectionEvent::default();
         event.source_fragments = Some(fragments);
         source.selection_range(&event)
+    }
+
+    #[test]
+    fn tag_requires_exact_authored_text() {
+        let source = TextViewSource::new("authored");
+        assert!(source.checked_tag("(authored)", 1..9).is_some());
+        assert!(source.checked_tag("(different)", 1..10).is_none());
+        assert!(source.checked_tag("(authored)", 2..9).is_none());
+    }
+
+    #[test]
+    fn projection_declines_whitespace_only_even_when_exactly_tagged() {
+        let source = TextViewSource::new("letters   follow");
+        assert_eq!(
+            select(&source, vec![fragment(&source, Some(7), "   ")]),
+            None
+        );
     }
 
     #[test]

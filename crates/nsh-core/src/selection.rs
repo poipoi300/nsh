@@ -53,6 +53,7 @@ impl TextPosition {
 
 /// The origin of text a document renderer mounts. Offsets are UTF-8 bytes
 /// in the document identified by `document`. A decoration has no offset.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextSource {
     /// The renderer's identifier for this version of the document.
@@ -73,6 +74,7 @@ pub struct TextSourceTag {
 }
 
 /// A selected portion of a source-tagged mounted span.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TextSourceFragment {
     /// Its source position (or the origin of a decoration).

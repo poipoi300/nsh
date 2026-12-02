@@ -58,6 +58,44 @@ const failing = () => {
 const events = (sent) =>
   sent.filter(([name, p]) => name === "onHost" && p.type === "event").map(([, p]) => p.event);
 
+test("a synthetic ellipsis has no mounted selection coordinates", () => {
+  const { player } = fakePlayer();
+  const text = {};
+  const run = {
+    _start: 4,
+    _ellipsis: true,
+    parentNode: { _id: 9, _selectionRevision: 12 },
+    textContent: "word…",
+    contains: (node) => node === text,
+    closest: () => run,
+  };
+  const area = { querySelectorAll: () => [run] };
+  const range = {
+    startContainer: text,
+    startOffset: 0,
+    endContainer: text,
+    endOffset: 4,
+    intersectsNode: () => true,
+  };
+  const saved = globalThis.document;
+  globalThis.document = {
+    createRange() {
+      let end = 0;
+      return {
+        setStart() {},
+        setEnd(_node, offset) { end = offset; },
+        toString() { return run.textContent.slice(0, end); },
+      };
+    },
+  };
+  try {
+    assert.equal(player.selectionRuns(area, range), "9@12:4-8;");
+    assert.equal(player.selectionRuns(area, { ...range, endOffset: 5 }), "");
+  } finally {
+    globalThis.document = saved;
+  }
+});
+
 test("keyboard context menus have no pointer even when Chromium names a mouse", () => {
   const { player } = fakePlayer();
   const el = {

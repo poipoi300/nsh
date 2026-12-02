@@ -131,6 +131,7 @@ pub struct TextSelectionEvent {
     /// Source fragments of this selection, if the platform and the text
     /// renderer provide coordinates. `None` means the selection contains
     /// text whose origin could not be proved.
+    #[doc(hidden)]
     pub source_fragments: Option<Vec<crate::selection::TextSourceFragment>>,
 }
 
