@@ -28825,6 +28825,44 @@ fn selection_source_runs_cover_the_inline_attachment_text() {
     ));
 }
 
+#[test]
+fn selection_source_runs_decide_attachments_at_their_edges() {
+    // The placeholder of the attachment is at 5 in the parent's 12 units
+    // ("left " U+FFFC " right"); its own text, "chip", is node 7.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 3, Tag::Text, 2, &[]);
+    add_source_text(&mut c, 4, 3, "left ", &[]);
+    add(&mut c, 6, Tag::View, 3, &[]);
+    add_source_text(&mut c, 7, 6, "chip", &[]);
+    add_source_text(&mut c, 9, 3, " right", &[]);
+    c.commit().unwrap();
+
+    // A selection that stops right before the placeholder, or starts right
+    // after it, crosses no attachment.
+    assert!(selection_has_source_runs(&c, 2, &[(3, 0..5)]));
+    assert!(selection_has_source_runs(&c, 2, &[(3, 6..12)]));
+    // One that starts on the placeholder, or ends right after it, crosses it
+    // with the attachment's own text unselected.
+    assert!(!selection_has_source_runs(&c, 2, &[(3, 5..12)]));
+    assert!(!selection_has_source_runs(&c, 2, &[(3, 0..6)]));
+    // Selected as well, the same edges are fine.
+    assert!(selection_has_source_runs(&c, 2, &[(3, 0..12), (7, 0..4)]));
+    // The attachment's text must be covered with no gap: the runs of one
+    // node are joined where they touch or overlap only.
+    assert!(!selection_has_source_runs(
+        &c,
+        2,
+        &[(3, 0..12), (7, 0..2), (7, 3..4)]
+    ));
+    assert!(!selection_has_source_runs(&c, 2, &[(3, 0..12), (7, 1..4)]));
+    assert!(selection_has_source_runs(
+        &c,
+        2,
+        &[(3, 0..12), (7, 2..4), (7, 0..3)]
+    ));
+}
+
 fn touch_down(path: Vec<NodeId>) -> EventPayload {
     EventPayload::Touch(Box::new(crate::TouchEvent {
         phase: crate::TouchPhase::Start,
