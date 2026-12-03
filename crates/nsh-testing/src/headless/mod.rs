@@ -3862,13 +3862,14 @@ mod tests {
         }
     }
 
-    /// An input, a button and a link, with only Mod+Return bound (outside
-    /// text fields).
+    /// An input, a button, a link view and a markdown link, with only
+    /// Mod+Return bound (outside text fields).
     #[component]
     fn ModifiedPresses() -> impl IntoElement {
         let presses = signal(0_u32);
         let opens = signal(0_u32);
         let sends = signal(0_u32);
+        let follows = signal(0_u32);
         on_key_with(
             "mod+enter",
             KeyOptions {
@@ -3893,12 +3894,20 @@ mod tests {
                     .on_press(move || opens.update(|p| *p += 1))
                     .child(text("Open")),
             )
+            .child(
+                nsh_base::text_view()
+                    .markdown("See [the guide](https://example.com/guide)")
+                    .on_link_press(move |_: &nsh_base::TextViewLinkPressEvent| {
+                        follows.update(|p| *p += 1);
+                    }),
+            )
             .child(text(move || {
                 format!(
-                    "Presses {} opens {} sends {}",
+                    "Presses {} opens {} sends {} follows {}",
                     presses.get(),
                     opens.get(),
-                    sends.get()
+                    sends.get(),
+                    follows.get()
                 )
             }))
     }
@@ -3916,7 +3925,7 @@ mod tests {
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
             let state = |presses: u32, opens: u32, sends: u32| {
-                format!("Presses {presses} opens {opens} sends {sends}")
+                format!("Presses {presses} opens {opens} sends {sends} follows 0")
             };
             // Mod is Command on macOS and Control elsewhere, and bound.
             let held: &[&str] = if os == Os::MacOs {
@@ -3962,14 +3971,30 @@ mod tests {
                 app.wait_for(&state(presses, opens, 1))
                     .unwrap_or_else(|e| panic!("{os:?} link {modifier}+enter: {e}"));
             }
+            // So does a markdown link, a text span with a focus stop of its
+            // own and no view role.
+            app.press_key("tab").unwrap();
+            let mut follows = 0;
+            for modifier in held.iter().copied().chain(["shift"]) {
+                app.press_key(&format!("{modifier}+enter")).unwrap();
+                follows += 1;
+                app.wait_for(&format!(
+                    "Presses {presses} opens {opens} sends 1 follows {follows}"
+                ))
+                .unwrap_or_else(|e| panic!("{os:?} markdown link {modifier}+enter: {e}"));
+            }
             // In the text field neither is a press.
+            app.press_key("shift+tab").unwrap();
             app.press_key("shift+tab").unwrap();
             app.press_key("shift+tab").unwrap();
             app.press_key("shift+tab").unwrap();
             app.type_text("id:note", "Hi").unwrap();
             app.press_key("alt+space").unwrap();
             app.press_key("alt+enter").unwrap();
-            app.wait_for(&state(presses, opens, 1)).unwrap();
+            app.wait_for(&format!(
+                "Presses {presses} opens {opens} sends 1 follows {follows}"
+            ))
+            .unwrap();
         }
     }
 
