@@ -2466,6 +2466,14 @@ impl Screen {
         std::mem::take(&mut self.js_grants)
     }
 
+    /// Whether view `id` has the link role (Return with Control, Alt or
+    /// Command held activates a link, as in a browser, and no other control).
+    pub(crate) fn is_link(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(&id)
+            .is_some_and(|v| v.role == AccessibilityRole::Link)
+    }
+
     /// Whether view `id` reports `event`.
     pub(crate) fn hears(&self, id: NodeId, event: EventKind) -> bool {
         self.nodes

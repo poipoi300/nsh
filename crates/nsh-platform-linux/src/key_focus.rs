@@ -509,12 +509,18 @@ pub(crate) fn is_control(surface: &Surface, focus: &gtk::Widget) -> bool {
 /// ([`core_input::activates_focused_control`]), once the app's bindings
 /// passed on them: those of the focus for the plain keys
 /// ([`core_input::presses_focused_control`]), all of them with Control,
-/// Alt or Command held. A stop that takes no presses (a `focusable` chart)
+/// Alt or Command held, when Space presses any stop and Return only a link
+/// (as in a browser). A stop that takes no presses (a `focusable` chart)
 /// hears them through the shortcuts only. True when it was pressed.
 fn presses(surface: &Surface, view: &NshView, key: Key, held: nsh_core::keymap::Modifiers) -> bool {
-    if !core_input::activates_focused_control(key, held)
-        || !view.state().events.contains(EventKind::Press)
-    {
+    let (takes_presses, link) = {
+        let state = view.state();
+        (
+            state.events.contains(EventKind::Press),
+            state.props.accessibility.role == nsh_core::AccessibilityRole::Link,
+        )
+    };
+    if !takes_presses || !core_input::activates_focused_control(key, held, link) {
         return false;
     }
     crate::input::activate(surface, view);
@@ -717,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    fn modified_return_and_space_press_a_stop_that_takes_presses() {
+    fn modified_space_presses_a_stop_and_modified_return_only_a_link() {
         run(|| {
             let surface = surface();
             views(&surface);
@@ -735,21 +741,37 @@ mod tests {
                     0,
                 )
             };
-            // A stop that takes presses: Return and Space press it plain
-            // and, once no binding took the key, with Control, Alt or
-            // Command (Super) held.
-            focus(&stop);
-            assert!(stop.is_focus());
-            for held in [
-                gdk::ModifierType::empty(),
-                gdk::ModifierType::SHIFT_MASK,
+            let modified = [
                 gdk::ModifierType::CONTROL_MASK,
                 gdk::ModifierType::ALT_MASK,
                 gdk::ModifierType::SUPER_MASK,
                 gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK,
-            ] {
+            ];
+            let plain_keys = [gdk::ModifierType::empty(), gdk::ModifierType::SHIFT_MASK];
+            // A stop that takes presses: Return and Space press it plain.
+            // With Control, Alt or Command (Super) held, once no binding
+            // took the key, Space presses it and Return does not, as a
+            // browser has it for a button.
+            focus(&stop);
+            assert!(stop.is_focus());
+            for held in plain_keys {
                 for key in [gdk::Key::Return, gdk::Key::space] {
                     assert!(pressed(&window, key, held), "{key:?} with {held:?}");
+                }
+            }
+            for held in modified {
+                assert!(pressed(&window, gdk::Key::space, held), "space {held:?}");
+                for key in [gdk::Key::Return, gdk::Key::KP_Enter] {
+                    assert!(!pressed(&window, key, held), "{key:?} with {held:?}");
+                }
+            }
+            // The same stop as a link: Return presses it with them too.
+            props(&surface, 2, |props| {
+                props.accessibility.role = nsh_core::AccessibilityRole::Link;
+            });
+            for held in plain_keys.into_iter().chain(modified) {
+                for key in [gdk::Key::Return, gdk::Key::KP_Enter] {
+                    assert!(pressed(&window, key, held), "link {key:?} with {held:?}");
                 }
             }
             // No other key does.
@@ -762,6 +784,11 @@ mod tests {
             props(&surface, 3, |props| props.focusable = Some(true));
             focus(&plain);
             assert!(plain.is_focus());
+            assert!(!pressed(
+                &window,
+                gdk::Key::space,
+                gdk::ModifierType::CONTROL_MASK
+            ));
             assert!(!pressed(
                 &window,
                 gdk::Key::Return,

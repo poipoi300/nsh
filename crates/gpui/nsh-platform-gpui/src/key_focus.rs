@@ -132,7 +132,8 @@ pub(crate) fn on_control(surface: &Surface) -> bool {
 /// Return or Space press the focused stop when it takes presses
 /// ([`nsh_core::input::activates_focused_control`]), once the bindings of
 /// the focus passed on them (all of them with Control, Alt or Command
-/// held): a binding of Return elsewhere does not act instead of the
+/// held, when Space presses any stop and Return only a link, as in a
+/// browser): a binding of Return elsewhere does not act instead of the
 /// control the focus was moved to. True when handled.
 pub(crate) fn key(surface: &Surface, event: &KeyEvent) -> bool {
     use nsh_core::keymap::{Key, Modifiers};
@@ -150,13 +151,20 @@ pub(crate) fn key(surface: &Surface, event: &KeyEvent) -> bool {
         shift: m.shift,
         cmd: m.meta,
     };
-    if !event.down || !nsh_core::input::activates_focused_control(key, held) {
+    if !event.down {
         return false;
     }
     let Some(view) = focused(surface) else {
         return false;
     };
-    if !view.state().events.contains(EventKind::Press) {
+    let (takes_presses, link) = {
+        let state = view.state();
+        (
+            state.events.contains(EventKind::Press),
+            state.props.accessibility.role == nsh_core::AccessibilityRole::Link,
+        )
+    };
+    if !takes_presses || !nsh_core::input::activates_focused_control(key, held, link) {
         return false;
     }
     surface.event(view.id(), EventKind::Press, EventPayload::None);

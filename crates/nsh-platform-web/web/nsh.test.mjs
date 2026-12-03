@@ -888,7 +888,7 @@ test("Return and Space press the focused control unless the focus binds them", (
   assert.deepEqual(fired, [7, 7, 7, 7, 9]);
 });
 
-test("Return and Space with Control, Alt or Command press the control no shortcut took", () => {
+test("with Control, Alt or Command Space presses a control and Return only a link, as a browser has it", () => {
   const { player } = fakePlayer();
   // The app binds Mod+Return only (binding 7): every other key of the
   // modified ones is no shortcut's, as the native match answers.
@@ -914,23 +914,34 @@ test("Return and Space with Control, Alt or Command press the control no shortcu
     return prevented;
   };
   const button = focusView(true, {});
+  const link = focusView(true, { role: "link" });
   const chart = focusView(false, { focusable: true });
-  // Ctrl+Return on a link opens it in the default browser: the press is delivered.
-  assert.equal(key(button, { key: "Enter", ctrlKey: true }), true);
-  assert.equal(key(button, { key: "Enter", altKey: true }), true);
-  assert.equal(key(button, { key: "Enter", metaKey: true }), true);
+  // A button: Space presses with any modifiers, Return only without
+  // Control, Alt or Command (Chromium clicks no button on Ctrl+Return).
   assert.equal(key(button, { key: " ", ctrlKey: true }), true);
   assert.equal(key(button, { key: " ", altKey: true, shiftKey: true }), true);
-  assert.deepEqual(pressed, [button, button, button, button, button]);
+  assert.equal(key(button, { key: " ", metaKey: true }), true);
+  assert.equal(key(button, { key: "Enter", shiftKey: true }), true);
+  assert.deepEqual(pressed, [button, button, button, button]);
+  assert.equal(key(button, { key: "Enter", ctrlKey: true }), false);
+  assert.equal(key(button, { key: "Enter", altKey: true }), false);
+  assert.equal(key(button, { key: "Enter", metaKey: true, shiftKey: true }), false);
+  assert.equal(pressed.length, 4);
   assert.deepEqual(fired, []);
-  // The app's shortcut keeps its key (Ctrl+Alt: mods 3 is not Mod+Return's 9).
-  key(button, { key: "Enter", ctrlKey: true, metaKey: true });
-  assert.deepEqual(pressed.length, 5);
+  // A link: Ctrl+Return opens it in the default browser, as in a browser.
+  assert.equal(key(link, { key: "Enter", ctrlKey: true }), true);
+  assert.equal(key(link, { key: "Enter", altKey: true }), true);
+  assert.equal(key(link, { key: "Enter", metaKey: true }), true);
+  assert.equal(key(link, { key: "Enter" }), true);
+  assert.deepEqual(pressed.slice(4), [link, link, link, link]);
+  // The app's shortcut keeps its key (Ctrl+Meta: mods 9 is Mod+Return's).
+  key(link, { key: "Enter", ctrlKey: true, metaKey: true });
+  assert.deepEqual(pressed.length, 8);
   assert.deepEqual(fired, [7]);
   // A stop that takes no presses, and no control at all, press nothing.
   assert.equal(key(chart, { key: "Enter", ctrlKey: true }), false);
   assert.equal(key(null, { key: "Enter", ctrlKey: true }), false);
-  assert.equal(pressed.length, 5);
+  assert.equal(pressed.length, 8);
 });
 
 test("a key a field's own handler took is not the page's shortcut as well", () => {

@@ -992,23 +992,28 @@ pub fn presses_focused_control(
     key: crate::keymap::Key,
     modifiers: crate::keymap::Modifiers,
 ) -> bool {
-    !(modifiers.ctrl || modifiers.alt || modifiers.cmd) && activates_focused_control(key, modifiers)
+    !(modifiers.ctrl || modifiers.alt || modifiers.cmd)
+        && activates_focused_control(key, modifiers, false)
 }
 
 /// Whether a key down that no shortcut, menu key equivalent or capture rule
-/// took activates the control with the keyboard focus: Return / Enter or
-/// Space, with any modifiers (Ctrl+Return on a link opens it in a new
-/// place, as in a browser). The control hears the same press as for the
+/// took activates the control with the keyboard focus (`link`: it has the
+/// link role), as a browser does: Space presses a control whatever
+/// Control, Alt or Command is held; Return does so only with none of them
+/// held, or on a link (Ctrl+Return on a link opens it in a new place),
+/// where a button ignores it. The control hears the same press as for the
 /// plain key; what it does with the held modifiers is its own (a link
 /// reads them from the keyboard state).
 pub fn activates_focused_control(
     key: crate::keymap::Key,
-    _modifiers: crate::keymap::Modifiers,
+    modifiers: crate::keymap::Modifiers,
+    link: bool,
 ) -> bool {
-    matches!(
-        key,
-        crate::keymap::Key::Enter | crate::keymap::Key::Char(' ')
-    )
+    match key {
+        crate::keymap::Key::Char(' ') => true,
+        crate::keymap::Key::Enter => link || !(modifiers.ctrl || modifiers.alt || modifiers.cmd),
+        _ => false,
+    }
 }
 
 /// Where a context menu asked for without a pointer (the keyboard, an
@@ -1466,37 +1471,51 @@ mod tests {
     }
 
     #[test]
-    fn modified_return_and_space_activate_a_control_no_shortcut_took() {
+    fn modified_space_presses_any_control_and_modified_return_only_a_link() {
         use crate::keymap::{Key, Modifiers};
         let none = Modifiers::default();
         let shift = Modifiers {
             shift: true,
             ..none
         };
+        let held = [
+            Modifiers { ctrl: true, ..none },
+            Modifiers { alt: true, ..none },
+            Modifiers { cmd: true, ..none },
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..none
+            },
+        ];
         for key in [Key::Enter, Key::Char(' ')] {
-            // Plain (Shift may be held): before the shortcuts, and activates.
-            assert!(presses_focused_control(key, none));
-            assert!(presses_focused_control(key, shift));
-            assert!(activates_focused_control(key, none));
-            assert!(activates_focused_control(key, shift));
-            // Control, Alt or Command: the shortcuts first, then the control.
-            for held in [
-                Modifiers { ctrl: true, ..none },
-                Modifiers { alt: true, ..none },
-                Modifiers { cmd: true, ..none },
-                Modifiers {
-                    ctrl: true,
-                    shift: true,
-                    ..none
-                },
-            ] {
-                assert!(!presses_focused_control(key, held), "{key:?} {held:?}");
-                assert!(activates_focused_control(key, held), "{key:?} {held:?}");
+            // Plain (Shift may be held): before the shortcuts, and activates
+            // a link and any other control alike.
+            for link in [false, true] {
+                assert!(presses_focused_control(key, none));
+                assert!(presses_focused_control(key, shift));
+                assert!(activates_focused_control(key, none, link));
+                assert!(activates_focused_control(key, shift, link));
             }
+            // Control, Alt or Command: the shortcuts first, never before.
+            for m in held {
+                assert!(!presses_focused_control(key, m), "{key:?} {m:?}");
+            }
+        }
+        for m in held {
+            // As in a browser: Space presses a button with any modifiers,
+            // Return only a link.
+            assert!(activates_focused_control(Key::Char(' '), m, false), "{m:?}");
+            assert!(activates_focused_control(Key::Char(' '), m, true), "{m:?}");
+            assert!(!activates_focused_control(Key::Enter, m, false), "{m:?}");
+            assert!(activates_focused_control(Key::Enter, m, true), "{m:?}");
         }
         // No other key activates a control.
         for key in [Key::Char('a'), Key::Tab, Key::Escape, Key::Backspace] {
-            assert!(!activates_focused_control(key, none));
+            for link in [false, true] {
+                assert!(!activates_focused_control(key, none, link));
+                assert!(!activates_focused_control(key, held[0], link));
+            }
             assert!(!presses_focused_control(key, none));
         }
     }

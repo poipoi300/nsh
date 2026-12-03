@@ -3862,10 +3862,12 @@ mod tests {
         }
     }
 
-    /// A button and an input, with only Mod+Return bound (outside text fields).
+    /// An input, a button and a link, with only Mod+Return bound (outside
+    /// text fields).
     #[component]
     fn ModifiedPresses() -> impl IntoElement {
         let presses = signal(0_u32);
+        let opens = signal(0_u32);
         let sends = signal(0_u32);
         on_key_with(
             "mod+enter",
@@ -3884,53 +3886,90 @@ mod tests {
                     .on_press(move || presses.update(|p| *p += 1))
                     .child(text("Go")),
             )
+            .child(
+                view()
+                    .test_id("open")
+                    .role(AccessibilityRole::Link)
+                    .on_press(move || opens.update(|p| *p += 1))
+                    .child(text("Open")),
+            )
             .child(text(move || {
-                format!("Presses {} sends {}", presses.get(), sends.get())
+                format!(
+                    "Presses {} opens {} sends {}",
+                    presses.get(),
+                    opens.get(),
+                    sends.get()
+                )
             }))
     }
 
+    /// As a browser has it (Chromium, probed with real key events): on a
+    /// button Return with Control, Alt or Command held presses nothing and
+    /// Space presses with any modifiers; on a link Return presses with any
+    /// of them. Plain Return and Space, and with Shift, press both.
     #[test]
-    fn modified_return_and_space_press_the_control_no_shortcut_took() {
+    fn modified_return_presses_a_link_and_no_button_but_modified_space_presses_a_button() {
         for os in [Os::MacOs, Os::Web, Os::Linux] {
             let mut config = EngineConfig::new(Root::of::<ModifiedPresses>());
             config.environment.os = os;
             config.environment.idiom = nsh_core::platform::Idiom::Desktop;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            // Tab past the input to the button.
-            app.press_key("tab").unwrap();
-            app.press_key("tab").unwrap();
-            app.press_key("enter").unwrap();
-            app.wait_for("Presses 1 sends 0")
-                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
-            // Control, Alt, Command (Ctrl+Return opens a link in the default
-            // browser; Mod is Command on macOS and Control elsewhere, and
-            // bound) and Shift: no shortcut has them, so the control hears
-            // the press.
+            let state = |presses: u32, opens: u32, sends: u32| {
+                format!("Presses {presses} opens {opens} sends {sends}")
+            };
+            // Mod is Command on macOS and Control elsewhere, and bound.
             let held: &[&str] = if os == Os::MacOs {
                 &["ctrl", "alt"]
             } else {
                 &["alt", "cmd"]
             };
+            // Tab past the input to the button.
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("enter").unwrap();
+            app.wait_for(&state(1, 0, 0))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
             let mut presses = 1;
-            for modifier in held.iter().copied().chain(["shift"]) {
-                for key in ["enter", "space"] {
-                    presses += 1;
-                    app.press_key(&format!("{modifier}+{key}")).unwrap();
-                    app.wait_for(&format!("Presses {presses} sends 0"))
-                        .unwrap_or_else(|e| panic!("{os:?} {modifier}+{key}: {e}"));
-                }
+            for modifier in held {
+                // Return does nothing on a button; the app's shortcut is
+                // not involved (Mod+Return is the bound one).
+                app.press_key(&format!("{modifier}+enter")).unwrap();
+                app.press_key(&format!("{modifier}+space")).unwrap();
+                presses += 1;
+                app.wait_for(&state(presses, 0, 0))
+                    .unwrap_or_else(|e| panic!("{os:?} button {modifier}: {e}"));
+            }
+            // Shift is no such modifier: it presses with both keys.
+            for key in ["enter", "space"] {
+                app.press_key(&format!("shift+{key}")).unwrap();
+                presses += 1;
+                app.wait_for(&state(presses, 0, 0))
+                    .unwrap_or_else(|e| panic!("{os:?} button shift+{key}: {e}"));
             }
             // The app's shortcut keeps its key.
             app.press_key("mod+enter").unwrap();
-            app.wait_for(&format!("Presses {presses} sends 1")).unwrap();
+            app.wait_for(&state(presses, 0, 1)).unwrap();
+            // On the link Return presses with and without them.
+            app.press_key("tab").unwrap();
+            app.press_key("enter").unwrap();
+            let mut opens = 1;
+            app.wait_for(&state(presses, opens, 1))
+                .unwrap_or_else(|e| panic!("{os:?} link: {e}"));
+            for modifier in held.iter().copied().chain(["shift"]) {
+                app.press_key(&format!("{modifier}+enter")).unwrap();
+                opens += 1;
+                app.wait_for(&state(presses, opens, 1))
+                    .unwrap_or_else(|e| panic!("{os:?} link {modifier}+enter: {e}"));
+            }
             // In the text field neither is a press.
+            app.press_key("shift+tab").unwrap();
             app.press_key("shift+tab").unwrap();
             app.press_key("shift+tab").unwrap();
             app.type_text("id:note", "Hi").unwrap();
             app.press_key("alt+space").unwrap();
             app.press_key("alt+enter").unwrap();
-            app.wait_for(&format!("Presses {presses} sends 1")).unwrap();
+            app.wait_for(&state(presses, opens, 1)).unwrap();
         }
     }
 

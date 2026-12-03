@@ -8858,8 +8858,9 @@ class Player {
     // Then they press the control (`nsh_core::input::activates_focused_control`):
     // a binding of Return elsewhere does not act instead of the control the
     // focus was moved to, and with Control, Alt or Command held the app's
-    // shortcuts above had the key first.
-    if (control && (e.key === "Enter" || e.key === " ")) {
+    // shortcuts above had the key first. As in a browser, Space then
+    // presses any control and Return only a link.
+    if (control && (e.key === " " || (e.key === "Enter" && (plain || focus._props?.role === "link")))) {
       e.preventDefault();
       e.stopPropagation();
       if (e.repeat) return;

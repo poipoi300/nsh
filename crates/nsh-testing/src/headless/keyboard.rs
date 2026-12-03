@@ -220,11 +220,16 @@ impl Headless {
                     break 'defaults;
                 }
                 // Then, with Control, Alt or Command held, which put the app's
-                // shortcuts first, the control too: Ctrl+Return opens a link
-                // in the default browser. The press carries no modifiers;
-                // the control reads what is held.
+                // shortcuts first, the control too, as a browser has it:
+                // Ctrl+Return opens a link in the default browser, a button
+                // ignores Return then, and Space presses it. The press
+                // carries no modifiers; the control reads what is held.
                 if let Some(view) = control
-                    && nsh_core::input::activates_focused_control(stroke.key, stroke.modifiers)
+                    && nsh_core::input::activates_focused_control(
+                        stroke.key,
+                        stroke.modifiers,
+                        self.screen.is_link(view),
+                    )
                 {
                     for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
                         self.send(view, kind, EventPayload::None);
