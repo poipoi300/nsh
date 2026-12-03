@@ -519,7 +519,7 @@ pub(crate) fn run_in_background(cx: &mut App) {
 
 /// Runs the app in the background from now on, or no longer, leaving the
 /// platform's app as it is (the tests' is GPUI's test platform's).
-#[cfg(all(test, feature = "shot"))]
+#[cfg(all(test, feature = "shot", not(target_os = "linux")))]
 pub(crate) fn set_in_background(on: bool, cx: &mut App) {
     if on {
         cx.set_global(Background {
