@@ -189,6 +189,11 @@ impl Headless {
                 // a binding of Return elsewhere does not act instead of it.
                 if let Some(view) = control
                     && nsh_core::input::presses_focused_control(stroke.key, stroke.modifiers)
+                    && nsh_core::input::activates_focused_control(
+                        stroke.key,
+                        stroke.modifiers,
+                        self.screen.is_link(view),
+                    )
                 {
                     for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
                         self.send(view, kind, EventPayload::None);

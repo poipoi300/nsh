@@ -509,8 +509,8 @@ pub(crate) fn is_control(surface: &Surface, focus: &gtk::Widget) -> bool {
 /// ([`core_input::activates_focused_control`]), once the app's bindings
 /// passed on them: those of the focus for the plain keys
 /// ([`core_input::presses_focused_control`]), all of them with Control,
-/// Alt or Command held, when Space presses any stop and Return only a link
-/// (as in a browser). A stop that takes no presses (a `focusable` chart)
+/// Alt or Command held. Modified Space presses buttons and modified Return
+/// presses links. A stop that takes no presses (a `focusable` chart)
 /// hears them through the shortcuts only. True when it was pressed.
 fn presses(surface: &Surface, view: &NshView, key: Key, held: nsh_core::keymap::Modifiers) -> bool {
     let (takes_presses, link) = {
@@ -773,6 +773,11 @@ mod tests {
                 for key in [gdk::Key::Return, gdk::Key::KP_Enter] {
                     assert!(pressed(&window, key, held), "link {key:?} with {held:?}");
                 }
+                assert_eq!(
+                    pressed(&window, gdk::Key::space, held),
+                    held.is_empty(),
+                    "link Space with {held:?}"
+                );
             }
             // No other key does.
             assert!(!pressed(

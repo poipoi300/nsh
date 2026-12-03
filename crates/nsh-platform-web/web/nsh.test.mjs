@@ -928,6 +928,11 @@ test("with Control, Alt or Command Space presses a control and Return only a lin
   assert.equal(key(button, { key: "Enter", metaKey: true, shiftKey: true }), false);
   assert.equal(pressed.length, 4);
   assert.deepEqual(fired, []);
+  // Modified Space stays available to the browser when a link is focused.
+  for (const modifiers of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true }]) {
+    assert.equal(key(link, { key: " ", ...modifiers }), false);
+  }
+  assert.equal(pressed.length, 4);
   // A link: Ctrl+Return opens it in the default browser, as in a browser.
   assert.equal(key(link, { key: "Enter", ctrlKey: true }), true);
   assert.equal(key(link, { key: "Enter", altKey: true }), true);

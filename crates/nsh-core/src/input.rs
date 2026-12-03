@@ -998,8 +998,8 @@ pub fn presses_focused_control(
 
 /// Whether a key down that no shortcut, menu key equivalent or capture rule
 /// took activates the control with the keyboard focus (`link`: it has the
-/// link role), as a browser does: Space presses a control whatever
-/// Control, Alt or Command is held; Return does so only with none of them
+/// link role): Space presses buttons with any modifiers, but modified
+/// Space does not press links. Return presses buttons only with none of Control, Alt or Command
 /// held, or on a link (Ctrl+Return on a link opens it in a new place),
 /// where a button ignores it. The control hears the same press as for the
 /// plain key; what it does with the held modifiers is its own (a link
@@ -1010,7 +1010,7 @@ pub fn activates_focused_control(
     link: bool,
 ) -> bool {
     match key {
-        crate::keymap::Key::Char(' ') => true,
+        crate::keymap::Key::Char(' ') => !link || modifiers == crate::keymap::Modifiers::default(),
         crate::keymap::Key::Enter => link || !(modifiers.ctrl || modifiers.alt || modifiers.cmd),
         _ => false,
     }
@@ -1471,7 +1471,7 @@ mod tests {
     }
 
     #[test]
-    fn modified_space_presses_any_control_and_modified_return_only_a_link() {
+    fn modified_space_presses_only_a_button_and_modified_return_only_a_link() {
         use crate::keymap::{Key, Modifiers};
         let none = Modifiers::default();
         let shift = Modifiers {
@@ -1489,13 +1489,16 @@ mod tests {
             },
         ];
         for key in [Key::Enter, Key::Char(' ')] {
-            // Plain (Shift may be held): before the shortcuts, and activates
-            // a link and any other control alike.
+            // Plain keys activate both. Shift keeps that behavior except
+            // for Space on a link.
             for link in [false, true] {
                 assert!(presses_focused_control(key, none));
                 assert!(presses_focused_control(key, shift));
                 assert!(activates_focused_control(key, none, link));
-                assert!(activates_focused_control(key, shift, link));
+                assert_eq!(
+                    activates_focused_control(key, shift, link),
+                    key == Key::Enter || !link
+                );
             }
             // Control, Alt or Command: the shortcuts first, never before.
             for m in held {
@@ -1506,7 +1509,7 @@ mod tests {
             // As in a browser: Space presses a button with any modifiers,
             // Return only a link.
             assert!(activates_focused_control(Key::Char(' '), m, false), "{m:?}");
-            assert!(activates_focused_control(Key::Char(' '), m, true), "{m:?}");
+            assert!(!activates_focused_control(Key::Char(' '), m, true), "{m:?}");
             assert!(!activates_focused_control(Key::Enter, m, false), "{m:?}");
             assert!(activates_focused_control(Key::Enter, m, true), "{m:?}");
         }

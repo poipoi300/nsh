@@ -132,8 +132,8 @@ pub(crate) fn on_control(surface: &Surface) -> bool {
 /// Return or Space press the focused stop when it takes presses
 /// ([`nsh_core::input::activates_focused_control`]), once the bindings of
 /// the focus passed on them (all of them with Control, Alt or Command
-/// held, when Space presses any stop and Return only a link, as in a
-/// browser): a binding of Return elsewhere does not act instead of the
+/// held): modified Space presses buttons and modified Return presses links.
+/// A binding of Return elsewhere does not act instead of the
 /// control the focus was moved to. True when handled.
 pub(crate) fn key(surface: &Surface, event: &KeyEvent) -> bool {
     use nsh_core::keymap::{Key, Modifiers};

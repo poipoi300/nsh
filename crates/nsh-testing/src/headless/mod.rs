@@ -3915,7 +3915,7 @@ mod tests {
     /// As a browser has it (Chromium, probed with real key events): on a
     /// button Return with Control, Alt or Command held presses nothing and
     /// Space presses with any modifiers; on a link Return presses with any
-    /// of them. Plain Return and Space, and with Shift, press both.
+    /// of them and modified Space does nothing.
     #[test]
     fn modified_return_presses_a_link_and_no_button_but_modified_space_presses_a_button() {
         for os in [Os::MacOs, Os::Web, Os::Linux] {
@@ -3970,6 +3970,13 @@ mod tests {
                 opens += 1;
                 app.wait_for(&state(presses, opens, 1))
                     .unwrap_or_else(|e| panic!("{os:?} link {modifier}+enter: {e}"));
+            }
+            for modifier in held.iter().copied().chain(["shift"]) {
+                app.press_key(&format!("{modifier}+space")).unwrap();
+                assert!(
+                    app.screen().shows(&state(presses, opens, 1)),
+                    "{os:?} link {modifier}+space pressed the link"
+                );
             }
             // So does a markdown link, a text span with a focus stop of its
             // own and no view role.

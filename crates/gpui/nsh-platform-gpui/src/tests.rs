@@ -305,9 +305,8 @@ mod keyboard_activation {
     }
 }
 
-/// As in a browser, with nothing bound: Space presses a focused control
-/// with any modifiers; Return with Control, Alt or Command held presses only
-/// a link; plain Return (or with Shift) presses either.
+/// With nothing bound, Space presses a button with any modifiers and a
+/// link without modifiers. Return presses a link even with modifiers.
 fn a_button_ignores_modified_return_and_a_link_takes_it(cx: &mut TestAppContext) {
     use keyboard_activation::{Controls, PRESSES};
 
@@ -330,12 +329,12 @@ fn a_button_ignores_modified_return_and_a_link_takes_it(cx: &mut TestAppContext)
                 let (done, flushed) = std::sync::mpsc::channel();
                 surface.control(move |engine| engine.flush(move |_| done.send(()).unwrap()));
                 flushed.recv_timeout(Duration::from_secs(10)).unwrap();
-                let expected: &[_] =
-                    if key == "space" || control == "link" || matches!(modifier, "" | "shift-") {
-                        &[control]
-                    } else {
-                        &[]
-                    };
+                let activates = match (control, key) {
+                    ("link", "space") => modifier.is_empty(),
+                    ("button", "enter") => matches!(modifier, "" | "shift-"),
+                    _ => true,
+                };
+                let expected: &[_] = if activates { &[control] } else { &[] };
                 let presses = std::mem::take(&mut *PRESSES.lock().unwrap());
                 assert_eq!(presses, expected, "{control}: {modifier}{key}");
             }
