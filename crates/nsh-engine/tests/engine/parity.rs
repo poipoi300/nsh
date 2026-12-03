@@ -321,7 +321,10 @@ report({
   run: typeof process.run,
 });
 "##,
-        serde_json::json!({}),
+        // An app that declares capabilities gets `os.homedir()` only with
+        // `homeDir` (#1499); without it the call throws `ERR_ACCESS_DENIED`
+        // and the script stops before it reports.
+        serde_json::json!({ "homeDir": true }),
         None,
         |_| {},
     );
