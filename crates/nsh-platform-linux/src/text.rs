@@ -389,12 +389,10 @@ pub(crate) struct PangoTextEngine {
 /// height (`natural`: byte range, ascent and descent of the spans' own
 /// fonts), around the attachments' placeholders, which keep their own.
 ///
-/// Runs in fallback fonts (CJK, emoji) must not grow the line either: Pango
-/// spreads an absolute line height evenly above and below a run, so a face
-/// with other proportions would still stick out of the primary font's
-/// ascent or descent. Those runs get the line height that brings them
-/// inside. Finding them takes a layout pass, skipped for ASCII text (no
-/// fallback).
+/// Pango centers an absolute line height on each shaped run's logical box.
+/// A fallback face or a missing-glyph box can have different proportions
+/// from the primary face, so its run gets the height that fits inside the
+/// primary ascent and descent. The shaping pass is skipped for ASCII.
 fn natural_line_heights(
     layout: &pango::Layout,
     attrs: &pango::AttrList,
@@ -417,10 +415,13 @@ fn natural_line_heights(
                 let on_placeholder = placeholders.iter().any(|&(a, b)| a < end && b > start);
                 let span = natural.iter().find(|&&(a, b, _, _)| start >= a && end <= b);
                 if let (false, Some(&(_, _, ascent, descent))) = (on_placeholder, span) {
-                    let metrics = item.analysis().font().metrics(None);
-                    let (a, d) = (metrics.ascent(), metrics.descent());
-                    if a > ascent || d > descent {
-                        let height = (2 * ascent - a + d).min(2 * descent - d + a).max(1);
+                    let (_, logical) = iter.run_extents();
+                    let above = iter.baseline() - logical.y();
+                    let below = logical.height() - above;
+                    let height = (2 * ascent - above + below)
+                        .min(2 * descent - below + above)
+                        .max(1);
+                    if height < ascent + descent {
                         fallbacks.push((start, end, height));
                     }
                 }
@@ -730,8 +731,8 @@ impl TextEngine for PangoTextEngine {
                 insert(pango::AttrInt::new_letter_spacing(to_pango(style.letter_spacing.0)).into());
             }
             // Lines are as tall as the span's own font
-            // ([`natural_line_heights`]): a fallback font (CJK, emoji) must
-            // not grow them, or an input grows when the user types Chinese
+            // ([`natural_line_heights`]): a fallback font (CJK, emoji) or a
+            // missing glyph must not grow them, or an input grows when the user types Chinese
             // (UIKit keeps the font's line height too).
             if style.line_height.0 > 0.0 {
                 // Not on the attachments' placeholders: Pango gives every
@@ -3034,6 +3035,11 @@ mod fallback_tests {
         t
     }
 
+    /// Whether a fallback face has the characters or none does (Pango then
+    /// draws a missing-glyph box in the primary face, with a logical box of
+    /// its own), the line keeps the primary face's height. Which fonts are
+    /// installed decides which case CJK and emoji take; U+10FFFD (private
+    /// use) is in no font.
     #[test]
     fn fallback_fonts_keep_the_line_height() {
         let engine = PangoTextEngine::new("sans-serif".into());
@@ -3041,6 +3047,7 @@ mod fallback_tests {
         let latin = h("Grace");
         assert_eq!(h("Grace你好世界"), latin, "CJK");
         assert_eq!(h("Grace😀"), latin, "emoji");
+        assert_eq!(h("Grace\u{10FFFD}"), latin, "a character no font has");
     }
     /// The core shares measurements between the widths from a text's widest
     /// line to the one measured (`breaks_lines_greedily`): each of them
