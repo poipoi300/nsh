@@ -187,6 +187,7 @@ fn windows(cx: &mut TestAppContext) {
     // core part a host serves by default.
     crate::set_ui_sets(vec![nsh_base::registry()]);
     keys_reach_the_fields_of_a_surface_showing_a_native_component(cx);
+    a_button_ignores_modified_return_and_a_link_takes_it(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
@@ -275,6 +276,79 @@ fn wait_for_focus_stop(
             "the focusable view is not drawn"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+mod keyboard_activation {
+    use std::sync::Mutex;
+
+    use nsh_core::prelude::*;
+
+    pub(super) static PRESSES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    #[component]
+    pub(super) fn Controls() -> impl IntoElement {
+        view()
+            .child(
+                view()
+                    .focusable(true)
+                    .on_press(|| PRESSES.lock().unwrap().push("button"))
+                    .child(text("Button")),
+            )
+            .child(
+                view()
+                    .focusable(true)
+                    .role(AccessibilityRole::Link)
+                    .on_press(|| PRESSES.lock().unwrap().push("link"))
+                    .child(text("Link")),
+            )
+    }
+}
+
+/// As in a browser, with nothing bound: Space presses a focused control
+/// with any modifiers; Return with Control, Alt or Command held presses only
+/// a link; plain Return (or with Shift) presses either.
+fn a_button_ignores_modified_return_and_a_link_takes_it(cx: &mut TestAppContext) {
+    use keyboard_activation::{Controls, PRESSES};
+
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+    view.update(cx, |view, _| view.load(App::Rust(Root::of::<Controls>())));
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    let surface = view.read_with(cx, |view, _| view.surface().clone());
+    let button = wait_for_focus_stop(&surface, cx);
+    view.update(cx, |_, cx| {
+        crate::key_focus::focus(&surface, &button);
+        crate::rt::flush(cx);
+    });
+    cx.run_until_parked();
+
+    for control in ["button", "link"] {
+        for key in ["enter", "space"] {
+            for modifier in ["", "shift-", "ctrl-", "alt-", "super-", "ctrl-shift-"] {
+                cx.simulate_keystrokes(&format!("{modifier}{key}"));
+                let (done, flushed) = std::sync::mpsc::channel();
+                surface.control(move |engine| engine.flush(move |_| done.send(()).unwrap()));
+                flushed.recv_timeout(Duration::from_secs(10)).unwrap();
+                let expected: &[_] =
+                    if key == "space" || control == "link" || matches!(modifier, "" | "shift-") {
+                        &[control]
+                    } else {
+                        &[]
+                    };
+                let presses = std::mem::take(&mut *PRESSES.lock().unwrap());
+                assert_eq!(presses, expected, "{control}: {modifier}{key}");
+            }
+        }
+        if control == "button" {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let stop = crate::key_focus::focused(&surface).expect("link focus stop");
+            assert_eq!(
+                stop.state().props.accessibility.role,
+                nsh_core::AccessibilityRole::Link
+            );
+        }
     }
 }
 
