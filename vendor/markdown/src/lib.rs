@@ -378,11 +378,74 @@ mod harden_tests {
     fn assert_linear(unit: &str, bytes: usize, options: &ParseOptions) {
         let small = unit.repeat(bytes / unit.len());
         let large = unit.repeat(4 * bytes / unit.len());
-        let ratio = parse_cost(&large, options) / parse_cost(&small, options).max(1e-4);
+        assert_linear_ratio(unit, &small, &large, options);
+    }
+
+    fn assert_linear_ratio(name: &str, small: &str, large: &str, options: &ParseOptions) {
+        let ratio = parse_cost(large, options) / parse_cost(small, options).max(1e-4);
         assert!(
             ratio < 9.0,
-            "4x {unit:?} ({} bytes) cost {ratio:.1}x the CPU time",
+            "4x {name} ({} bytes) cost {ratio:.1}x the CPU time",
             small.len()
+        );
+    }
+
+    /// A label is normalized only when it has no more non-whitespace characters than the
+    /// longest definition. These sit on that bound, where whitespace collapses and case folding
+    /// grows a character (`ﬃ` folds to `FFI`).
+    #[test]
+    fn labels_on_the_length_of_the_longest_definition_still_match() {
+        let options = Options::gfm();
+        for (doc, links) in [
+            ("[ab]\n\n[ab]: /x", 1),
+            ("[abc]\n\n[ab]: /x", 0),
+            // Upstream's normalizing drops the first space of a label that starts with a word.
+            ("[a b]\n\n[ab]: /x", 1),
+            ("[ab]\n\n[a b]: /x", 1),
+            ("[a \n  b]\n\n[a b]: /x", 1),
+            ("[ﬃ]\n\n[ffi]: /x", 1),
+            ("[ffi]\n\n[ﬃ]: /x", 1),
+            ("[[[ab]]]\n\n[ab]: /x", 1),
+            ("[x][ab] [ab][] [abc][ab]\n\n[ab]: /x", 3),
+        ] {
+            let html = to_html_with_options(doc, &options).unwrap();
+            assert_eq!(
+                html.matches("href=\"/x\"").count(),
+                links,
+                "{:?}: {}",
+                doc,
+                html
+            );
+        }
+        // The longest definition is a footnote's.
+        let html = to_html_with_options("[^abc]\n\n[^abc]: note\n\n[a]: /x", &options).unwrap();
+        assert!(html.contains("data-footnote-ref"), "{}", html);
+    }
+
+    #[test]
+    fn nested_brackets_cost_grows_linearly() {
+        let options = ParseOptions::gfm();
+        for definitions in ["", "[ref]: /url\n\n"] {
+            let brackets =
+                |depth| format!("{definitions}{}{}", "[".repeat(depth), "]".repeat(depth));
+            assert_linear_ratio(
+                "nested brackets",
+                &brackets(8_192),
+                &brackets(32_768),
+                &options,
+            );
+        }
+    }
+
+    #[test]
+    fn nested_emphasis_cost_grows_linearly() {
+        let options = ParseOptions::gfm();
+        let emphasis = |depth| format!("{}a{}", "*".repeat(depth), "*".repeat(depth));
+        assert_linear_ratio(
+            "nested emphasis",
+            &emphasis(8_192),
+            &emphasis(32_768),
+            &options,
         );
     }
 

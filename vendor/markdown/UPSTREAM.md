@@ -22,6 +22,7 @@
    - Fix `subtokenize::divide_events` to compute the shifted `next` link index from `child_index` rather than assuming `old_prev + 2`.
 5. **`src/util/edit_map.rs`**:
    - Replace `EditMap`'s O(N) linear scan per insertion with `alloc::collections::BTreeMap` so large tables and many-edit paragraphs resolve in O(N log N) instead of O(N²).
+   - Keep each index's additions in a `VecDeque`, so `add_before` at one index prepends without copying the additions already there: nested emphasis (`***…a***`) adds before the same index once per match, which took 2.4 s at 128 KB.
 6. **`src/to_mdast.rs` + `src/mdast.rs`**:
    - Convert all `unreachable!()` / `panic!()` / `.unwrap()` / `.expect()` sites in `to_mdast.rs` to return `Result<..., message::Message>`, and bound AST depth at `MAX_TREE_DEPTH = 160`.
    - Implement iterative `Drop` and `ToString` for `mdast::Node`.
@@ -31,3 +32,5 @@
    - Match attention closers through ordered sets of the openers that can match them (by marker, parent event, size class and whether the opener can close) instead of walking back over every earlier sequence, and keep removed sequences in place instead of shifting the rest of the vector. A run of closers that cannot match (`a_ a_ a_`, `~~a~~~~a~~`) and a run of matches (`*a*a*a*`) were quadratic: `~~a~~` repeated to 128 KB took 28 s. The parent event stands in for the cloned `stack`, because two sequences have the same stack exactly when they share the innermost open event.
    - Find the end of each list item run in one pass, and find the list a new item goes on with by balance, marker and the place the next item must start, instead of re-skipping the nested items after every candidate (`- ```` on every line: 2.6 s at 128 KB).
    - `to_html` still computes `list_loose` once per list over the span of the list, so a reply of 21,000 nested lists (`- ```` repeated) costs the square of its size there; `to_mdast` stops at `MAX_TREE_DEPTH` before that matters, and callers that want HTML for untrusted input must parse with `to_mdast` first.
+9. **`src/construct/label_end.rs`, `src/parser.rs`**:
+   - Normalize a label's identifier only when it has no more non-whitespace characters than the longest definition (`ParseState::longest_definition`, 0 when there are none). Nested labels (`[[[…]]]`) overlap, and normalizing each in full took 2.0 s at 128 KB. Normalizing collapses whitespace and folds case, which never removes a character, so a longer label cannot match.

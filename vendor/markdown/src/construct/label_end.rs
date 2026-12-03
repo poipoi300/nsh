@@ -253,31 +253,29 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
     let start_index = tokenizer.tokenize_state.label_starts.len() - 1;
     let start = &tokenizer.tokenize_state.label_starts[start_index];
 
-    let indices = (
+    let parse_state = tokenizer.parse_state;
+    // We don’t care about virtual spaces, so `indices` and `as_str` are fine.
+    let label = Slice::from_indices(
+        parse_state.bytes,
         tokenizer.events[start.start.1].point.index,
         tokenizer.events[tokenizer.tokenize_state.end].point.index,
     );
-
-    // We don’t care about virtual spaces, so `indices` and `as_str` are fine.
-    let mut id = normalize_identifier(
-        Slice::from_indices(tokenizer.parse_state.bytes, indices.0, indices.1).as_str(),
-    );
+    let mut id = definable_identifier(label.as_str(), parse_state.longest_definition);
 
     // See if this matches a footnote definition.
     if start.kind == LabelKind::GfmFootnote {
-        if tokenizer.parse_state.gfm_footnote_definitions.contains(&id) {
+        if matches!(&id, Some(id) if parse_state.gfm_footnote_definitions.contains(id)) {
             return State::Retry(StateName::LabelEndOk);
         }
 
         // Nope, this might be a normal link?
         tokenizer.tokenize_state.label_starts[start_index].kind = LabelKind::GfmUndefinedFootnote;
-        let mut new_id = String::new();
-        new_id.push('^');
-        new_id.push_str(&id);
-        id = new_id;
+        if let Some(id) = &mut id {
+            id.insert(0, '^');
+        }
     }
 
-    let defined = tokenizer.parse_state.definitions.contains(&id);
+    let defined = matches!(&id, Some(id) if parse_state.definitions.contains(id));
 
     match tokenizer.current {
         // Resource (`[asd](fgh)`)?
@@ -311,6 +309,23 @@ pub fn after(tokenizer: &mut Tokenizer) -> State {
             StateName::LabelEndNok
         }),
     }
+}
+
+/// The normalized identifier of `label`, or `None` when it is longer than
+/// every definition (`longest`, in characters) and so cannot match one.
+///
+/// Nested labels (`[[[a]]]`) overlap, so normalizing each of them in full
+/// costs the square of the nesting. Normalizing collapses whitespace and
+/// folds case, which can grow a character but never removes one: a label
+/// with more than `longest` other characters is longer than any definition.
+fn definable_identifier(label: &str, longest: usize) -> Option<String> {
+    let too_long = label.len() > longest
+        && label
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r' | ' '))
+            .nth(longest)
+            .is_some();
+    (!too_long).then(|| normalize_identifier(label))
 }
 
 /// After `]`, at `[`, but not at a full reference.

@@ -8,8 +8,12 @@
 //! And, in other cases, it’s needed to parse subcontent: pass some events
 //! through another tokenizer and inject the result.
 
+use alloc::{
+    collections::{btree_map::Entry, BTreeMap, VecDeque},
+    vec::Vec,
+};
+
 use crate::event::Event;
-use alloc::{collections::BTreeMap, vec::Vec};
 
 /// Shift `previous` and `next` links according to `jumps`.
 ///
@@ -58,7 +62,7 @@ fn shift_links(events: &mut [Event], jumps: &[(usize, usize, usize)]) {
 #[derive(Debug)]
 pub struct EditMap {
     /// Record of changes keyed by event index.
-    map: BTreeMap<usize, (usize, Vec<Event>)>,
+    map: BTreeMap<usize, (usize, VecDeque<Event>)>,
 }
 
 impl EditMap {
@@ -99,7 +103,7 @@ impl EditMap {
         let mut vecs = Vec::with_capacity(map.len() * 2 + 1);
         for (at, (remove, add)) in map.into_iter().rev() {
             vecs.push(events.split_off(at + remove));
-            vecs.push(add);
+            vecs.push(Vec::from(add));
             events.truncate(at);
         }
         vecs.push(events.split_off(0));
@@ -113,24 +117,25 @@ impl EditMap {
 }
 
 /// Create an edit.
-fn add_impl(edit_map: &mut EditMap, at: usize, remove: usize, mut add: Vec<Event>, before: bool) {
+fn add_impl(edit_map: &mut EditMap, at: usize, remove: usize, add: Vec<Event>, before: bool) {
     if remove == 0 && add.is_empty() {
         return;
     }
 
-    match edit_map.map.get_mut(&at) {
-        Some((existing_remove, existing_add)) => {
-            *existing_remove += remove;
-
-            if before {
-                add.append(existing_add);
-                *existing_add = add;
-            } else {
-                existing_add.append(&mut add);
-            }
+    match edit_map.map.entry(at) {
+        Entry::Vacant(entry) => {
+            entry.insert((remove, add.into()));
         }
-        None => {
-            edit_map.map.insert(at, (remove, add));
+        Entry::Occupied(mut entry) => {
+            let (existing_remove, existing_add) = entry.get_mut();
+            *existing_remove += remove;
+            if before {
+                for event in add.into_iter().rev() {
+                    existing_add.push_front(event);
+                }
+            } else {
+                existing_add.extend(add);
+            }
         }
     }
 }

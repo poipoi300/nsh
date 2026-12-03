@@ -25,6 +25,9 @@ pub struct ParseState<'a> {
     pub definitions: Vec<String>,
     /// Set of defined GFM footnote definition identifiers.
     pub gfm_footnote_definitions: Vec<String>,
+    /// Length in characters of the longest identifier in `definitions` and
+    /// `gfm_footnote_definitions` (0 when there are none).
+    pub longest_definition: usize,
 }
 
 /// Turn a string of markdown into events.
@@ -46,6 +49,7 @@ pub fn parse<'a>(
         },
         definitions: vec![],
         gfm_footnote_definitions: vec![],
+        longest_definition: 0,
     };
 
     let start = Point {
@@ -65,6 +69,13 @@ pub fn parse<'a>(
     let mut events = tokenizer.events;
 
     loop {
+        for id in result
+            .definitions
+            .iter()
+            .chain(&result.gfm_footnote_definitions)
+        {
+            parse_state.longest_definition = parse_state.longest_definition.max(id.chars().count());
+        }
         let fn_defs = &mut parse_state.gfm_footnote_definitions;
         let defs = &mut parse_state.definitions;
         fn_defs.append(&mut result.gfm_footnote_definitions);
