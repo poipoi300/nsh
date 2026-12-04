@@ -426,6 +426,24 @@ impl ElementRef {
         answer
     }
 
+    /// Whether the topmost pointer target at `point` in this element's
+    /// window is the element itself or one of its mounted descendants.
+    /// Pass a pointer's page coordinates in points. The query uses the
+    /// layout of the commit it goes out with, including clipping and
+    /// portaled overlays. It does not dispatch any event. An unmounted
+    /// element answers false.
+    pub fn contains_window_hit(&self, point: Point<Points>) -> Answer<bool> {
+        let (answer, slot) = Answer::new();
+        let pending = slot.clone();
+        if self
+            .reach(|node, executor| executor.act(Action::ContainsWindowHit(node, point, pending)))
+            .is_none()
+        {
+            slot.borrow_mut().deliver(false);
+        }
+        answer
+    }
+
     /// Where a list's viewport starts among its rows (TS:
     /// `ref.measureScrollPosition()`): the row there and how far into it,
     /// as the list lays its rows out, from the layout of the commit this

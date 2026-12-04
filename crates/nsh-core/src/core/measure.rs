@@ -126,11 +126,11 @@ impl<M: TextEngine> Core<M> {
         {
             return None;
         }
-        let pointer = match node.props.as_deref().map(|p| p.pointer_events) {
-            Some(PointerEvents::Auto) | None => node.class_pointer,
-            Some(set) => set,
+        let pointer = if top {
+            PointerEvents::Auto
+        } else {
+            node.pointer_events()
         };
-        let pointer = if top { PointerEvents::Auto } else { pointer };
         if pointer == PointerEvents::None {
             return None;
         }
@@ -172,6 +172,142 @@ impl<M: TextEngine> Core<M> {
             && pointer != PointerEvents::BoxNone
             && node.mounted_events().contains(crate::EventKind::Press))
         .then_some((node.id, p))
+    }
+
+    /// Tests mounted ancestry: an overlay is a child of the root view
+    /// that hosts it, as it is for native pointer hit testing.
+    pub(super) fn contains_window_hit(&self, id: NodeId, point: Point<Points>) -> bool {
+        let Ok(target) = self.key(id) else {
+            return false;
+        };
+        let window = if self.window_ids.values().any(|(node, _)| *node == id) {
+            id
+        } else {
+            self.window_of(target)
+        };
+        let Ok(root) = self.key(window) else {
+            return false;
+        };
+        // Dialogs are presented over the window, independently of the
+        // bounds and clipping of their logical parents.
+        let hit = self
+            .roots
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&k| {
+                let node = &self.nodes[k as usize];
+                node.kind == Kind::Modal
+                    && k != root
+                    && !self.window_ids.values().any(|(id, _)| *id == node.id)
+                    && self.window_of(k) == window
+                    && self.displayed_in_tree(k)
+            })
+            .find_map(|k| self.window_hit_in(k, point))
+            .or_else(|| self.window_hit_in(root, point));
+        let Some(mut hit) = hit else {
+            return false;
+        };
+        while hit != NO_KEY {
+            if hit == target {
+                return true;
+            }
+            let node = &self.nodes[hit as usize];
+            hit = if let Some(host) = self.overlay(hit).and_then(|state| state.host) {
+                self.key(host).unwrap_or(NO_KEY)
+            } else if hit == root || node.kind == Kind::Modal {
+                break;
+            } else {
+                node.parent
+            };
+        }
+        false
+    }
+
+    fn window_hit_in(&self, key: Key, at: Point<Points>) -> Option<Key> {
+        use crate::props::PointerEvents;
+
+        let node = &self.nodes[key as usize];
+        if !node.created
+            || node.layout.is_none()
+            || (key != self.root && !valid(&node.frame))
+            || node.view_style.hidden
+            || node.hidden_in_text
+            || node.spare
+        {
+            return None;
+        }
+        let pointer = node.pointer_events();
+        if pointer == PointerEvents::None {
+            return None;
+        }
+        let size = if key == self.root {
+            self.viewport
+        } else {
+            node.frame.size
+        };
+        let clips = key == self.root
+            || node.kind == Kind::Modal
+            || node.view_style.overflow_hidden
+            || matches!(
+                node.kind,
+                Kind::Scroll | Kind::List | Kind::Stack | Kind::Image | Kind::Input
+            );
+        let area = crate::input::hit_area(
+            at,
+            size,
+            node.props
+                .as_deref()
+                .map_or_else(Default::default, |props| props.hit_slop),
+            node.overflow,
+            clips,
+            crate::input::laid_out(node.kind.view_kind(), node.id),
+        );
+        if area.children && pointer != PointerEvents::BoxOnly {
+            // Overlays bypass their logical parent's bounds and open
+            // above this hosted root's ordinary children.
+            if key == self.root || node.kind == Kind::Modal {
+                for &child in self.overlays.iter().rev() {
+                    if self
+                        .overlay(child)
+                        .is_some_and(|state| state.host == Some(node.id))
+                        && let Some(hit) = self.window_hit_child(child, at)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+            let inner = match node.scroll.as_deref() {
+                Some(scroll) => point(
+                    Points((at.x.0 + scroll.offset.0) / scroll.zoom),
+                    Points((at.y.0 + scroll.offset.1) / scroll.zoom),
+                ),
+                None => at,
+            };
+            let children = node.children.iter().copied().filter(|&k| {
+                let child = &self.nodes[k as usize];
+                !child.inline && !child.is_overlay() && child.kind != Kind::Modal
+            });
+            let hit = if node.ranked_children {
+                let mut ordered: Vec<_> = children.collect();
+                ordered.sort_by_key(|&k| self.nodes[k as usize].stack_rank());
+                ordered
+                    .into_iter()
+                    .rev()
+                    .find_map(|k| self.window_hit_child(k, inner))
+            } else {
+                children.rev().find_map(|k| self.window_hit_child(k, inner))
+            };
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        (area.in_slop && pointer != PointerEvents::BoxNone).then_some(key)
+    }
+
+    fn window_hit_child(&self, key: Key, at: Point<Points>) -> Option<Key> {
+        let origin = self.nodes[key as usize].frame.origin;
+        self.window_hit_in(key, point(at.x - origin.x, at.y - origin.y))
     }
 
     /// Where view `id` is, from the last layout; `None` when it is not in

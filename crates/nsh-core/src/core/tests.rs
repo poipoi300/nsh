@@ -43761,3 +43761,153 @@ mod sandboxed_guests {
         assert!(settle(&mut c).contains(&"first Err(Stale)".to_string()));
     }
 }
+
+mod window_hit {
+    use super::*;
+    use crate::prelude::*;
+
+    #[component]
+    fn HitTargets() -> impl IntoElement {
+        let target = element_ref();
+        let fixed = element_ref();
+        let clipped = element_ref();
+        let unattached = element_ref();
+        let result = signal(String::new());
+        let run = view().on_press(move |_: &()| {
+            spawn(async move {
+                let at = |x, y| point(px(x), px(y));
+                for (label, element, x, y) in [
+                    ("base", target, 15.0, 15.0),
+                    ("covered", target, 45.0, 15.0),
+                    ("ignored", target, 75.0, 15.0),
+                    ("portal_owner", target, 105.0, 15.0),
+                    ("portal_view", fixed, 105.0, 15.0),
+                    ("visible_child", clipped, 15.0, 85.0),
+                    ("clipped", clipped, 15.0, 125.0),
+                    ("foreground", target, 135.0, 15.0),
+                    ("outside", target, 175.0, 15.0),
+                    ("unattached", unattached, 15.0, 15.0),
+                ] {
+                    let hit = element.contains_window_hit(at(x, y)).await;
+                    result.update(|out| out.push_str(&format!("{label}:{hit} ")));
+                }
+            });
+        });
+        view()
+            .w(px(200.0))
+            .h(px(150.0))
+            .child(
+                view()
+                    .absolute()
+                    .left(px(120.0))
+                    .top(px(0.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .z_index(1),
+            )
+            .child(
+                view()
+                    .element_ref(&target)
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(150.0))
+                    .h(px(135.0))
+                    .child(
+                        view()
+                            .absolute()
+                            .top(px(70.0))
+                            .w(px(30.0))
+                            .h(px(20.0))
+                            .overflow_hidden()
+                            .child(
+                                view()
+                                    .element_ref(&clipped)
+                                    .absolute()
+                                    .top(px(10.0))
+                                    .w(px(30.0))
+                                    .h(px(55.0)),
+                            ),
+                    )
+                    .child(
+                        overlay()
+                            .element_ref(&fixed)
+                            .left(px(90.0))
+                            .top(px(0.0))
+                            .w(px(30.0))
+                            .h(px(30.0)),
+                    ),
+            )
+            .child(
+                overlay()
+                    .left(px(30.0))
+                    .top(px(0.0))
+                    .w(px(30.0))
+                    .h(px(30.0)),
+            )
+            .child(
+                overlay()
+                    .left(px(60.0))
+                    .top(px(0.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .pointer_events(PointerEvents::None)
+                    .child(view().w(px(30.0)).h(px(30.0))),
+            )
+            .child(run.test_id("query-window"))
+            .child(text(move || result.get()).absolute().top(px(140.0)))
+    }
+
+    #[test]
+    fn contains_window_hit_follows_mounted_pointer_order() {
+        let mut core = core();
+        let mut registry = crate::element::Registry::new();
+        registry.register::<HitTargets>();
+        core.set_components(registry);
+        apply(
+            &mut core,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: crate::Prop::Component(std::any::type_name::<HitTargets>().into()),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        core.commit().unwrap();
+        let query = core
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.props
+                    .as_ref()
+                    .is_some_and(|props| props.test_id.as_deref() == Some("query-window"))
+            })
+            .expect("query button")
+            .1
+            .id;
+        assert!(core.component_event(query, EventKind::Press, &EventPayload::None));
+        for _ in 0..12 {
+            core.run_component_tasks();
+            core.commit();
+        }
+        let expected = "base:true covered:false ignored:true portal_owner:false portal_view:true visible_child:true clipped:false foreground:false outside:false unattached:false ";
+        assert!(
+            core.nodes.iter().any(|(_, node)| node.text == expected),
+            "query result: {:?}",
+            core.nodes
+                .iter()
+                .map(|(_, n)| &n.text)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+        );
+    }
+}

@@ -693,6 +693,8 @@ pub(super) struct Components {
     /// Elements to measure once this commit is laid out
     /// ([`crate::element::ElementRef::measure`]).
     pub(super) measures: Vec<(NodeId, AnswerSlot<Option<crate::Measurement>>)>,
+    /// Window hit queries to answer after layout.
+    pub(super) window_hits: Vec<(NodeId, crate::Point<crate::Points>, AnswerSlot<bool>)>,
     /// Lists to tell where their viewports start once this commit is laid
     /// out ([`crate::element::ElementRef::measure_scroll_position`]).
     pub(super) text_sources: Vec<(NodeId, AnswerSlot<Vec<crate::selection::MountedTextSource>>)>,
@@ -814,6 +816,7 @@ impl Default for Components {
             fetch_requests: Vec::new(),
             next_fetch: 1,
             animations: FxHashMap::default(),
+            window_hits: Vec::new(),
             measures: Vec::new(),
             text_sources: Vec::new(),
             scroll_positions: Vec::new(),
@@ -6012,6 +6015,9 @@ impl<M: TextEngine> Core<M> {
                 self.set_builtin_scrollbars(theme.map(|theme| (source, theme)))
             }
             Action::Measure(id, answer) => self.components.measures.push((id, answer)),
+            Action::ContainsWindowHit(id, point, answer) => {
+                self.components.window_hits.push((id, point, answer));
+            }
             Action::TextSources(id, answer) => self.components.text_sources.push((id, answer)),
             Action::MeasureScrollPosition(id, answer) => {
                 self.components.scroll_positions.push((id, answer))

@@ -225,6 +225,8 @@ pub(crate) enum Action {
     Measure(NodeId, AnswerSlot<Option<crate::Measurement>>),
     /// Reads the mounted source fragments in a view.
     TextSources(NodeId, AnswerSlot<Vec<crate::selection::MountedTextSource>>),
+    /// Queries the topmost pointer target with this commit's layout.
+    ContainsWindowHit(NodeId, crate::Point<crate::Points>, AnswerSlot<bool>),
     /// Measures where the list's viewport starts among its rows with the
     /// layout of the commit the action goes out with; the position
     /// resolves the slot.

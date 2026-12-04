@@ -838,6 +838,14 @@ impl Node {
         style
     }
 
+    fn pointer_events(&self) -> crate::PointerEvents {
+        use crate::PointerEvents;
+        match self.props.as_deref().map(|p| p.pointer_events) {
+            Some(PointerEvents::Auto) | None => self.class_pointer,
+            Some(set) => set,
+        }
+    }
+
     /// The touch, accessibility and test properties as platforms take
     /// them: the `pointer-events-*` classes around it apply unless a prop
     /// says otherwise, a `disabled` view is so for screen readers too (as a
@@ -856,9 +864,7 @@ impl Node {
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.tab_after);
         props.key_parent = self.key_parent;
-        if props.pointer_events == crate::props::PointerEvents::Auto {
-            props.pointer_events = self.class_pointer;
-        }
+        props.pointer_events = self.pointer_events();
         if self.states & crate::tailwind::state::DISABLED != 0 {
             props.accessibility.state.disabled = true;
         }
@@ -3190,6 +3196,11 @@ impl<M: TextEngine> Core<M> {
         // The components' measurements, with this commit's layout as JS's.
         for (id, answer) in std::mem::take(&mut self.components.measures) {
             answer.borrow_mut().deliver(self.measure(id));
+        }
+        for (id, point, answer) in std::mem::take(&mut self.components.window_hits) {
+            answer
+                .borrow_mut()
+                .deliver(self.contains_window_hit(id, point));
         }
         for (id, answer) in std::mem::take(&mut self.components.text_sources) {
             answer.borrow_mut().deliver(self.text_sources(id));
