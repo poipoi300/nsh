@@ -246,6 +246,17 @@ impl<M: TextEngine> Core<M> {
         } else {
             node.frame.size
         };
+        let transform = self.mounted_transform(key);
+        let at = if transform.is_identity() {
+            at
+        } else {
+            let (offset, depth) = node.view_style.transform_origin.offset(size);
+            let origin = point(offset.x + size.width / 2.0, offset.y + size.height / 2.0);
+            transform
+                .matrix(|_| None)
+                .around_origin(origin, depth)
+                .unproject(at)?
+        };
         let clips = key == self.root
             || node.kind == Kind::Modal
             || node.view_style.overflow_hidden

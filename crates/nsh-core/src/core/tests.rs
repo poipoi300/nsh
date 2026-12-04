@@ -28881,6 +28881,48 @@ fn touch_down(path: Vec<NodeId>) -> EventPayload {
 }
 
 #[test]
+fn active_interaction_handles_escape_before_the_overlay() {
+    use crate::{
+        element::Root,
+        keymap::{KeyMatch, Keystroke},
+        prelude::*,
+    };
+
+    #[component]
+    fn EscapeDuringDrag() -> impl IntoElement {
+        let dragging = signal(true);
+        let covered = signal(true);
+        effect(move || {
+            if dragging.get() {
+                on_escape_before_overlays(move || dragging.set(false));
+            }
+        });
+        view()
+            .child(text(move || format!("Dragging: {}", dragging.get())))
+            .child(when(covered, move || {
+                overlay().on_cancel(move || covered.set(false))
+            }))
+    }
+
+    let mut core = core();
+    core.set_viewport(size(px(400.0), px(400.0)));
+    core.mount_root(&Root::of::<EscapeDuringDrag>());
+    core.commit();
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    let KeyMatch::Fire(binding) = core.keymap().find(escape, true, false) else {
+        panic!("Escape should be bound while editing");
+    };
+    assert_ne!(binding, overlay::ESCAPE_BINDING);
+    let key_command = |id| EventPayload::Value(PayloadValue::Number(f64::from(id)));
+    assert!(core.component_event(ROOT_ID, EventKind::KeyCommand, &key_command(binding)));
+    assert_eq!(views::texts(&core.commit().unwrap()), ["Dragging: false"]);
+    assert_eq!(
+        core.keymap().find(escape, true, false),
+        KeyMatch::Fire(overlay::ESCAPE_BINDING)
+    );
+}
+
+#[test]
 fn overlays_hear_presses_outside_and_cancel_from_the_top() {
     use StyleValue::Number;
     let mut c = core();
@@ -43909,5 +43951,405 @@ mod window_hit {
                 .filter(|text| !text.is_empty())
                 .collect::<Vec<_>>()
         );
+    }
+}
+
+mod window_hit_geometry {
+    use super::*;
+    use crate::prelude::*;
+
+    fn run_queries(
+        queries: Vec<(&'static str, ElementRef, f32, f32)>,
+        result: Signal<String>,
+    ) -> impl IntoElement {
+        view()
+            .on_press(move |_: &()| {
+                let queries = queries.clone();
+                spawn(async move {
+                    for (label, element, x, y) in queries {
+                        let hit = element.contains_window_hit(point(px(x), px(y))).await;
+                        result.update(|out| out.push_str(&format!("{label}:{hit} ")));
+                    }
+                });
+            })
+            .test_id("query-window")
+            .absolute()
+            .left(px(390.0))
+            .top(px(390.0))
+            .w(px(5.0))
+            .h(px(5.0))
+    }
+
+    #[component]
+    fn WindowGeometry() -> impl IntoElement {
+        let transformed_target = element_ref();
+        let nested_target = element_ref();
+        let inner_portal = element_ref();
+        let outer_portal = element_ref();
+        let scrolled = element_ref();
+        let edge = element_ref();
+        let scaled = element_ref();
+        let transformed_child = element_ref();
+        let rotated = element_ref();
+        let flat = element_ref();
+        let slop = element_ref();
+        let box_only_child = element_ref();
+        let box_none = element_ref();
+        let box_none_child = element_ref();
+        let under_hidden = element_ref();
+        let result = signal(String::new());
+        let queries = vec![
+            // Overlay frame at x 0..30 drawn at 60..90 by translate-x 60.
+            ("transform_drawn_over", transformed_target, 75.0, 15.0),
+            ("transform_layout_slot", transformed_target, 15.0, 15.0),
+            // Overlay inside an overlay covers nested_target at y 40..70.
+            ("nested_cover", nested_target, 15.0, 55.0),
+            ("nested_inner", inner_portal, 15.0, 55.0),
+            ("nested_outer_owner", outer_portal, 15.0, 55.0),
+            ("nested_uncovered", nested_target, 75.0, 55.0),
+            // Scroll viewport y 100..150, scrolled 30: row2 content 40..80 at window 110..150.
+            ("scroll_visible", scrolled, 15.0, 115.0),
+            ("scroll_clipped_below", scrolled, 15.0, 165.0),
+            ("scroll_unscrolled_slot", scrolled, 15.0, 105.0),
+            // Edge target at x 200..250, y 100..150.
+            ("edge_left_top", edge, 200.0, 100.0),
+            ("edge_inner_corner", edge, 249.9, 149.9),
+            ("edge_right", edge, 250.0, 120.0),
+            ("edge_bottom", edge, 220.0, 150.0),
+            ("edge_before_left", edge, 199.99, 120.0),
+            ("scaled_around_top_left", scaled, 48.0, 190.0),
+            ("outside_scaled_box", scaled, 62.0, 190.0),
+            ("nested_transformed_child", transformed_child, 280.0, 200.0),
+            ("old_child_slot", transformed_child, 255.0, 200.0),
+            ("rotated_corner", rotated, 198.0, 291.0),
+            ("old_rotation_slot", rotated, 215.0, 270.0),
+            ("flat_unhittable", flat, 315.0, 280.0),
+            ("inside_slop", slop, 7.0, 270.0),
+            ("outside_slop", slop, 4.0, 270.0),
+            ("box_only_blocks_child", box_only_child, 68.0, 270.0),
+            ("box_none_passes_through", box_none, 99.0, 270.0),
+            ("box_none_allows_child", box_none_child, 120.0, 270.0),
+            ("hidden_passes_through", under_hidden, 155.0, 270.0),
+        ];
+        view()
+            .w(px(400.0))
+            .h(px(400.0))
+            .child(
+                view()
+                    .element_ref(&transformed_target)
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(100.0))
+                    .h(px(30.0)),
+            )
+            .child(
+                overlay()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .translate_x(px(60.0)),
+            )
+            .child(
+                view()
+                    .element_ref(&nested_target)
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(40.0))
+                    .w(px(100.0))
+                    .h(px(30.0)),
+            )
+            .child(
+                overlay()
+                    .element_ref(&outer_portal)
+                    .left(px(300.0))
+                    .top(px(0.0))
+                    .w(px(50.0))
+                    .h(px(50.0))
+                    .child(
+                        overlay()
+                            .element_ref(&inner_portal)
+                            .left(px(0.0))
+                            .top(px(40.0))
+                            .w(px(30.0))
+                            .h(px(30.0)),
+                    ),
+            )
+            .child(
+                scroll()
+                    .test_id("probe-scroll")
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(100.0))
+                    .w(px(100.0))
+                    .h(px(50.0))
+                    .child(view().w(px(100.0)).h(px(40.0)))
+                    .child(view().element_ref(&scrolled).w(px(100.0)).h(px(40.0)))
+                    .child(view().w(px(100.0)).h(px(40.0))),
+            )
+            .child(
+                view()
+                    .element_ref(&edge)
+                    .absolute()
+                    .left(px(200.0))
+                    .top(px(100.0))
+                    .w(px(50.0))
+                    .h(px(50.0)),
+            )
+            .child(
+                overlay()
+                    .element_ref(&scaled)
+                    .top(px(175.0))
+                    .left(px(0.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .scale(2.0)
+                    .transform_origin(crate::style::TransformOrigin::parse("left top").unwrap()),
+            )
+            .child(
+                view()
+                    .absolute()
+                    .left(px(160.0))
+                    .top(px(170.0))
+                    .w(px(40.0))
+                    .h(px(40.0))
+                    .translate_x(px(80.0))
+                    .scale(2.0)
+                    .transform_origin(crate::style::TransformOrigin::parse("left top").unwrap())
+                    .child(
+                        view()
+                            .element_ref(&transformed_child)
+                            .absolute()
+                            .left(px(10.0))
+                            .top(px(10.0))
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .translate_x(percentage(0.6)),
+                    ),
+            )
+            .child(
+                overlay()
+                    .element_ref(&rotated)
+                    .left(px(180.0))
+                    .top(px(265.0))
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .rotate(deg(90.0)),
+            )
+            .child(
+                overlay()
+                    .element_ref(&flat)
+                    .left(px(300.0))
+                    .top(px(265.0))
+                    .w(px(30.0))
+                    .h(px(30.0))
+                    .scale(0.0),
+            )
+            .child(
+                view()
+                    .element_ref(&slop)
+                    .absolute()
+                    .left(px(15.0))
+                    .top(px(260.0))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .hit_slop(crate::EdgeInsets::all(px(10.0))),
+            )
+            .child(
+                view()
+                    .pointer_events(PointerEvents::BoxOnly)
+                    .absolute()
+                    .left(px(60.0))
+                    .top(px(260.0))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .child(view().element_ref(&box_only_child).w_full().h_full()),
+            )
+            .child(
+                view()
+                    .element_ref(&box_none)
+                    .pointer_events(PointerEvents::BoxNone)
+                    .absolute()
+                    .left(px(95.0))
+                    .top(px(260.0))
+                    .w(px(40.0))
+                    .h(px(20.0))
+                    .child(
+                        view()
+                            .element_ref(&box_none_child)
+                            .absolute()
+                            .left(px(20.0))
+                            .w(px(20.0))
+                            .h_full(),
+                    ),
+            )
+            .child(
+                view()
+                    .element_ref(&under_hidden)
+                    .absolute()
+                    .left(px(140.0))
+                    .top(px(260.0))
+                    .w(px(25.0))
+                    .h(px(20.0)),
+            )
+            .child(
+                overlay()
+                    .left(px(140.0))
+                    .top(px(260.0))
+                    .w(px(25.0))
+                    .h(px(20.0))
+                    .invisible(),
+            )
+            .child(run_queries(queries, result))
+            .child(text(move || result.get()).absolute().top(px(380.0)))
+    }
+
+    fn node_with_test_id<M: TextEngine>(core: &Core<M>, id: &str) -> NodeId {
+        core.nodes
+            .iter()
+            .find(|(_, node)| {
+                node.props
+                    .as_ref()
+                    .is_some_and(|props| props.test_id.as_deref() == Some(id))
+            })
+            .expect(id)
+            .1
+            .id
+    }
+
+    #[test]
+    fn window_hit_follows_transforms_scrolling_and_pointer_bounds() {
+        let mut core = core();
+        core.set_viewport(size(px(400.0), px(400.0)));
+        core.mount_root(&crate::element::Root::of::<WindowGeometry>());
+        core.commit().unwrap();
+        let scroll = node_with_test_id(&core, "probe-scroll");
+        core.set_scroll_offset(scroll, point(px(0.0), px(30.0)), u32::MAX);
+        core.commit();
+        let query = node_with_test_id(&core, "query-window");
+        assert!(core.component_event(query, EventKind::Press, &EventPayload::None));
+        for _ in 0..30 {
+            core.run_component_tasks();
+            core.commit();
+        }
+        let texts: Vec<_> = core
+            .nodes
+            .iter()
+            .map(|(_, n)| n.text.clone())
+            .filter(|text| text.contains(':'))
+            .collect();
+        let expected = "transform_drawn_over:false transform_layout_slot:true nested_cover:false nested_inner:true nested_outer_owner:false nested_uncovered:true scroll_visible:true scroll_clipped_below:false scroll_unscrolled_slot:false edge_left_top:true edge_inner_corner:true edge_right:false edge_bottom:false edge_before_left:false scaled_around_top_left:true outside_scaled_box:false nested_transformed_child:true old_child_slot:false rotated_corner:true old_rotation_slot:false flat_unhittable:false inside_slop:true outside_slop:false box_only_blocks_child:false box_none_passes_through:false box_none_allows_child:true hidden_passes_through:true ";
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "got {texts:?}\nexpected {expected}"
+        );
+    }
+}
+
+mod window_hit_dialogs {
+    use super::*;
+    use crate::prelude::*;
+
+    #[component]
+    fn WindowDialog() -> impl IntoElement {
+        let under = element_ref();
+        let inside = element_ref();
+        let portal_in_modal = element_ref();
+        let result = signal(String::new());
+        let queries = vec![
+            ("under_modal_far_from_panel", under, 15.0, 15.0),
+            ("inside_modal_panel", inside, 210.0, 210.0),
+            ("modal_overlay_child", portal_in_modal, 310.0, 310.0),
+            ("inside_covered_by_modal_overlay", inside, 245.0, 245.0),
+        ];
+        view()
+            .w(px(400.0))
+            .h(px(400.0))
+            .child(
+                view()
+                    .element_ref(&under)
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(100.0))
+                    .h(px(100.0)),
+            )
+            .child(
+                view()
+                    .on_press(move |_: &()| {
+                        let queries = queries.clone();
+                        spawn(async move {
+                            for (label, element, x, y) in queries {
+                                let hit = element.contains_window_hit(point(px(x), px(y))).await;
+                                result.update(|out| out.push_str(&format!("{label}:{hit} ")));
+                            }
+                        });
+                    })
+                    .test_id("query-window")
+                    .absolute()
+                    .left(px(390.0))
+                    .top(px(0.0))
+                    .w(px(5.0))
+                    .h(px(5.0)),
+            )
+            .child(text(move || result.get()).absolute().top(px(380.0)))
+            .child(
+                modal().child(
+                    view()
+                        .w(px(400.0))
+                        .h(px(400.0))
+                        .child(
+                            view()
+                                .element_ref(&inside)
+                                .absolute()
+                                .left(px(200.0))
+                                .top(px(200.0))
+                                .w(px(50.0))
+                                .h(px(50.0)),
+                        )
+                        .child(
+                            overlay()
+                                .element_ref(&portal_in_modal)
+                                .left(px(240.0))
+                                .top(px(240.0))
+                                .w(px(80.0))
+                                .h(px(80.0)),
+                        ),
+                ),
+            )
+    }
+
+    #[test]
+    fn window_hit_uses_the_modal_root_and_its_overlays() {
+        let mut core = core();
+        core.set_viewport(size(px(400.0), px(400.0)));
+        core.mount_root(&crate::element::Root::of::<WindowDialog>());
+        core.commit();
+        let query = core
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.props
+                    .as_ref()
+                    .is_some_and(|props| props.test_id.as_deref() == Some("query-window"))
+            })
+            .unwrap()
+            .1
+            .id;
+        // The query view is under the modal; dispatch to it directly.
+        assert!(core.component_event(query, EventKind::Press, &EventPayload::None));
+        for _ in 0..30 {
+            core.run_component_tasks();
+            core.commit();
+        }
+        let texts: Vec<_> = core
+            .nodes
+            .iter()
+            .map(|(_, n)| n.text.clone())
+            .filter(|text| text.contains(':'))
+            .collect();
+        let expected = "under_modal_far_from_panel:false inside_modal_panel:true modal_overlay_child:true inside_covered_by_modal_overlay:false ";
+        assert!(texts.iter().any(|t| t == expected), "got {texts:?}");
     }
 }

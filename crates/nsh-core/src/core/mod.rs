@@ -794,8 +794,7 @@ impl Node {
         (self.z_index, self.sticky.is_some())
     }
 
-    /// The view style as platforms take it: translations by a fraction of
-    /// the size resolved with the current frame, a spare list cell hidden.
+    /// The view style as platforms take it, before resolving the transform.
     fn mounted_view_style(&self) -> Box<ViewStyle> {
         let mut style = Box::new(self.view_style.clone());
         style.elevation = self.elevation;
@@ -827,15 +826,20 @@ impl Node {
             style.background_color = crate::style::Color::TRANSPARENT;
             style.clear_background_images();
         }
-        if style.transform.has_fractions() {
-            let size = if self.frame.size.width.is_nan() {
-                Size::default()
-            } else {
-                self.frame.size
-            };
-            style.transform = style.transform.resolve_fractions(size);
-        }
         style
+    }
+
+    fn resolved_transform(&self) -> crate::transform::Transform {
+        let transform = self.view_style.transform;
+        if !transform.has_fractions() {
+            return transform;
+        }
+        let size = if self.frame.size.width.is_nan() {
+            Size::default()
+        } else {
+            self.frame.size
+        };
+        transform.resolve_fractions(size)
     }
 
     fn pointer_events(&self) -> crate::PointerEvents {

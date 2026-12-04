@@ -7120,9 +7120,9 @@ impl<M: TextEngine> Core<M> {
         });
     }
 
-    /// The surface's table: JS's bindings, then the views' (the newest that
-    /// may fire wins, so a view's wins over JS's of the same keystroke).
-    fn keymap(&self) -> Arc<crate::keymap::Keymap> {
+    /// The surface's table: JS bindings, view bindings, overlay Escape,
+    /// and Escape bindings owned by active interactions. The last match wins.
+    pub(super) fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
         let overlay = self.overlay_key_binding();
         if keys.list.is_empty() && overlay.is_none() {
@@ -7131,7 +7131,7 @@ impl<M: TextEngine> Core<M> {
         }
         let views = {
             let _entered = self.components.runtime.enter();
-            keys.bindings()
+            keys.bindings(overlay)
         };
         drop(keys);
         let bindings = self
@@ -7141,7 +7141,6 @@ impl<M: TextEngine> Core<M> {
             .iter()
             .copied()
             .chain(views)
-            .chain(overlay)
             .collect();
         Arc::new(crate::keymap::Keymap::new(bindings))
     }

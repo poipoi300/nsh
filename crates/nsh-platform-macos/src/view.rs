@@ -281,15 +281,8 @@ impl ViewState {
                 nsh_core::geometry::AbsoluteLength::Points(Points(side)),
                 nsh_core::geometry::REM_SIZE,
             )
-            .0 as f64
         };
-        let (ox, oy, oz) = (at(o.x, w), at(o.y, h), o.z.0 as f64);
-        // To the origin, transform, and back (row vectors).
-        Some(
-            translation(-ox, -oy, -oz)
-                .mul(&m)
-                .mul(&translation(ox, oy, oz)),
-        )
+        Some(m.around_origin(nsh_core::geometry::point(at(o.x, w), at(o.y, h)), o.z))
     }
 }
 

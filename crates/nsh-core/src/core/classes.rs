@@ -623,16 +623,23 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        style.transform = self.mounted_transform(key);
+        style
+    }
+
+    pub(super) fn mounted_transform(&self, key: Key) -> crate::transform::Transform {
+        let node = &self.nodes[key as usize];
+        let transform = node.resolved_transform();
         let parent = node.parent;
         if parent == NO_KEY || node.inline {
-            return style;
+            return transform;
         }
         let parent = &self.nodes[parent as usize];
         let Some(distance) = parent
             .child_perspective
             .filter(|_| self.perspective_steps(key) > 0)
         else {
-            return style;
+            return transform;
         };
         // CSS: the parent's perspective, around its center, applies to the
         // child's plane: `translate(-d) perspective() translate(d)` before
@@ -644,7 +651,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             node.frame.origin
         };
-        let (offset, _) = style.transform_origin.offset(own);
+        let (offset, _) = node.view_style.transform_origin.offset(own);
         let dx = origin.x.0 + own.width.0 / 2.0 + offset.x.0 - parent_size.width.0 / 2.0;
         let dy = origin.y.0 + own.height.0 / 2.0 + offset.y.0 - parent_size.height.0 / 2.0;
         use crate::transform::{Transform, TransformKind as T};
@@ -658,11 +665,10 @@ impl<M: TextEngine> Core<M> {
         ] {
             let _ = composed.push(kind, value);
         }
-        for op in style.transform.ops() {
+        for op in transform.ops() {
             let _ = composed.push(op.kind, op.value);
         }
-        style.transform = composed;
-        style
+        composed
     }
 
     /// Sets the inline style of `key`'s `part` (`None`: removes it).

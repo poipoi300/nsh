@@ -1679,6 +1679,31 @@ pub fn on_key_with_code(
     options: KeyOptions,
     handler: impl Fn(&str, &str) + 'static,
 ) {
+    bind_key(keystroke, options, false, handler);
+}
+
+/// Captures Escape in the current window while the current owner lives,
+/// before focused editors or overlays. Bind this for a transient
+/// interaction such as a drag so Escape cancels it first.
+pub fn on_escape_before_overlays(handler: impl Fn() + 'static) {
+    bind_key(
+        "escape",
+        KeyOptions {
+            when: crate::keymap::When::Always,
+            ..Default::default()
+        },
+        true,
+        move |_, _| handler(),
+    );
+}
+
+#[track_caller]
+fn bind_key(
+    keystroke: &str,
+    options: KeyOptions,
+    before_overlays: bool,
+    handler: impl Fn(&str, &str) + 'static,
+) {
     let os = os();
     let parsed = crate::keymap::Keystroke::parse_with(keystroke, apple_keys())
         .unwrap_or_else(|e| panic!("on_key: {e}"));
@@ -1701,6 +1726,7 @@ pub fn on_key_with_code(
         keystroke.into(),
         handler,
         window,
+        before_overlays,
     );
     let weak = Rc::downgrade(&keys);
     cleanup(move || {

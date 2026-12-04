@@ -6,7 +6,7 @@
 //! `m41..m43` hold the translation. A list `[A, B]` means "apply B, then
 //! A" like CSS, which in row-vector form is `B · A`.
 
-use crate::geometry::{Points, Radians, Size};
+use crate::geometry::{Point, Points, Radians, Size, point};
 
 /// Most entries a `transform` list can have: room for every step
 /// Tailwind's utilities compose (`translate`, `rotate`, `scale`, then
@@ -246,6 +246,65 @@ impl Matrix {
             }
         }
         Matrix(out)
+    }
+
+    /// Applies this transform about a local origin instead of (0, 0, 0).
+    pub fn around_origin(&self, origin: Point<Points>, depth: Points) -> Matrix {
+        let (x, y, z) = (
+            f64::from(origin.x.0),
+            f64::from(origin.y.0),
+            f64::from(depth.0),
+        );
+        let mut to_origin = Matrix::IDENTITY;
+        to_origin.0[12..15].copy_from_slice(&[-x, -y, -z]);
+        let mut from_origin = Matrix::IDENTITY;
+        from_origin.0[12..15].copy_from_slice(&[x, y, z]);
+        to_origin.mul(self).mul(&from_origin)
+    }
+
+    /// The point of a view's plane (z = 0) that row-vector transform `m`
+    /// shows at `p`, perspective included; `None` when `m` flattens the view
+    /// to a line.
+    pub fn unproject(&self, p: Point<Points>) -> Option<Point<Points>> {
+        let m = &self.0;
+        // [x y 1] · H = [X Y W] maps the plane to the screen.
+        let h = [
+            [m[0], m[1], m[3]],
+            [m[4], m[5], m[7]],
+            [m[12], m[13], m[15]],
+        ];
+        let det = h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1])
+            - h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0])
+            + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        // The inverse: the adjugate over the determinant.
+        let inv = [
+            [
+                (h[1][1] * h[2][2] - h[1][2] * h[2][1]) / det,
+                (h[0][2] * h[2][1] - h[0][1] * h[2][2]) / det,
+                (h[0][1] * h[1][2] - h[0][2] * h[1][1]) / det,
+            ],
+            [
+                (h[1][2] * h[2][0] - h[1][0] * h[2][2]) / det,
+                (h[0][0] * h[2][2] - h[0][2] * h[2][0]) / det,
+                (h[0][2] * h[1][0] - h[0][0] * h[1][2]) / det,
+            ],
+            [
+                (h[1][0] * h[2][1] - h[1][1] * h[2][0]) / det,
+                (h[0][1] * h[2][0] - h[0][0] * h[2][1]) / det,
+                (h[0][0] * h[1][1] - h[0][1] * h[1][0]) / det,
+            ],
+        ];
+        let (x, y) = (f64::from(p.x.0), f64::from(p.y.0));
+        let lx = x * inv[0][0] + y * inv[1][0] + inv[2][0];
+        let ly = x * inv[0][1] + y * inv[1][1] + inv[2][1];
+        let w = x * inv[0][2] + y * inv[1][2] + inv[2][2];
+        if w.abs() < 1e-12 {
+            return None;
+        }
+        Some(point(Points((lx / w) as f32), Points((ly / w) as f32)))
     }
 
     /// True if the matrix is a 2D affine transform (no depth, no
@@ -599,6 +658,16 @@ mod tests {
     /// Equal up to `f32`'s precision.
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-3
+    }
+
+    #[test]
+    fn unprojection_rejects_a_flattened_plane_and_a_point_at_infinity() {
+        let flat = Matrix::of(TransformKind::ScaleY, 0.0);
+        assert_eq!(flat.unproject(point(Points(1.0), Points(1.0))), None);
+
+        let mut perspective = Matrix::IDENTITY;
+        perspective.0[3] = 0.5;
+        assert_eq!(perspective.unproject(point(Points(2.0), Points(3.0))), None);
     }
 
     #[test]

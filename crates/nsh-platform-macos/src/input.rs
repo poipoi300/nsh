@@ -1575,54 +1575,11 @@ fn into_child(child: &NshView, p: (f32, f32)) -> Option<(f32, f32)> {
     let origin = child.ns().frame().origin;
     let d = (p.0 - origin.x as f32, p.1 - origin.y as f32);
     match child.state().transform() {
-        Some(m) => unproject(&m, d),
+        Some(m) => m
+            .unproject(point(Points(d.0), Points(d.1)))
+            .map(|local| (local.x.0, local.y.0)),
         None => Some(d),
     }
-}
-
-/// The point of a view's plane (z = 0) that row-vector transform `m`
-/// shows at `p`, perspective included; `None` when `m` flattens the view
-/// to a line.
-fn unproject(m: &nsh_core::Matrix, p: (f32, f32)) -> Option<(f32, f32)> {
-    let m = &m.0;
-    // [x y 1] · H = [X Y W] maps the plane to the screen.
-    let h = [
-        [m[0], m[1], m[3]],
-        [m[4], m[5], m[7]],
-        [m[12], m[13], m[15]],
-    ];
-    let det = h[0][0] * (h[1][1] * h[2][2] - h[1][2] * h[2][1])
-        - h[0][1] * (h[1][0] * h[2][2] - h[1][2] * h[2][0])
-        + h[0][2] * (h[1][0] * h[2][1] - h[1][1] * h[2][0]);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    // The inverse: the adjugate over the determinant.
-    let inv = [
-        [
-            (h[1][1] * h[2][2] - h[1][2] * h[2][1]) / det,
-            (h[0][2] * h[2][1] - h[0][1] * h[2][2]) / det,
-            (h[0][1] * h[1][2] - h[0][2] * h[1][1]) / det,
-        ],
-        [
-            (h[1][2] * h[2][0] - h[1][0] * h[2][2]) / det,
-            (h[0][0] * h[2][2] - h[0][2] * h[2][0]) / det,
-            (h[0][2] * h[1][0] - h[0][0] * h[1][2]) / det,
-        ],
-        [
-            (h[1][0] * h[2][1] - h[1][1] * h[2][0]) / det,
-            (h[0][1] * h[2][0] - h[0][0] * h[2][1]) / det,
-            (h[0][0] * h[1][1] - h[0][1] * h[1][0]) / det,
-        ],
-    ];
-    let (x, y) = (p.0 as f64, p.1 as f64);
-    let lx = x * inv[0][0] + y * inv[1][0] + inv[2][0];
-    let ly = x * inv[0][1] + y * inv[1][1] + inv[2][1];
-    let w = x * inv[0][2] + y * inv[1][2] + inv[2][2];
-    if w.abs() < 1e-12 {
-        return None;
-    }
-    Some(((lx / w) as f32, (ly / w) as f32))
 }
 
 /// `view` and its ancestors, innermost first.
@@ -3620,15 +3577,12 @@ mod tests {
         m.0[0] = 2.0;
         m.0[5] = 2.0;
         (m.0[12], m.0[13]) = (10.0, 20.0);
-        assert_eq!(unproject(&m, (30.0, 60.0)), Some((10.0, 20.0)));
+        let pt = |x, y| point(Points(x), Points(y));
+        assert_eq!(m.unproject(pt(30.0, 60.0)), Some(pt(10.0, 20.0)));
         assert_eq!(
-            unproject(&nsh_core::Matrix::IDENTITY, (3.0, 4.0)),
-            Some((3.0, 4.0))
+            nsh_core::Matrix::IDENTITY.unproject(pt(3.0, 4.0)),
+            Some(pt(3.0, 4.0))
         );
-        // Flattened to a line.
-        let mut flat = nsh_core::Matrix::IDENTITY;
-        flat.0[5] = 0.0;
-        assert_eq!(unproject(&flat, (1.0, 1.0)), None);
     }
 
     #[cfg(feature = "dev")]
@@ -3648,9 +3602,11 @@ mod tests {
         let shown = project(&m, (10.0, 20.0)).unwrap();
         assert!((shown.0 + 50.0 / 1.5).abs() < 0.0001);
         assert!((shown.1 - 40.0 / 1.5).abs() < 0.0001);
-        let local = unproject(&m, shown).unwrap();
-        assert!((local.0 - 10.0).abs() < 0.0001);
-        assert!((local.1 - 20.0).abs() < 0.0001);
+        let local = m
+            .unproject(point(Points(shown.0), Points(shown.1)))
+            .unwrap();
+        assert!((local.x.0 - 10.0).abs() < 0.0001);
+        assert!((local.y.0 - 20.0).abs() < 0.0001);
     }
 
     #[cfg(feature = "dev")]

@@ -23,6 +23,7 @@ pub(crate) struct ViewKey {
     /// The dialog root of the window of the app's own whose tree bound
     /// it; `None` for the main window's.
     pub(crate) window: Option<super::ElementRef>,
+    before_overlays: bool,
     pub(crate) text: Rc<str>,
     pub(crate) handler: KeyHandler,
 }
@@ -47,6 +48,7 @@ impl ViewKeys {
         text: Rc<str>,
         handler: KeyHandler,
         window: Option<super::ElementRef>,
+        before_overlays: bool,
     ) -> u32 {
         let id = FIRST_ID + self.next;
         self.next += 1;
@@ -55,6 +57,7 @@ impl ViewKeys {
             text,
             handler,
             window,
+            before_overlays,
         });
         self.changed = true;
         id
@@ -68,30 +71,32 @@ impl ViewKeys {
         Some(self.list.remove(i))
     }
 
-    /// The bindings as the platform matches them, each in its window's
-    /// root node; those of a window not mounted yet are left out (and
-    /// [`Self::unplaced`] set).
-    pub(crate) fn bindings(&mut self) -> Vec<KeyBinding> {
-        let mut unplaced = false;
-        let bindings = self
-            .list
-            .iter()
-            .filter_map(|k| {
-                let window = match k.window {
-                    None => crate::ROOT_ID,
-                    Some(element) => match element.node() {
-                        Some(node) => node,
-                        None => {
-                            unplaced = true;
-                            return None;
-                        }
-                    },
-                };
-                Some(k.binding.in_window(window))
-            })
-            .collect();
-        self.unplaced = unplaced;
-        bindings
+    /// Bindings in dispatch order (last match wins). Leave out bindings
+    /// whose window is not mounted yet.
+    pub(crate) fn bindings(&mut self, overlay: Option<KeyBinding>) -> Vec<KeyBinding> {
+        let mut ordinary = Vec::new();
+        let mut priority = Vec::new();
+        self.unplaced = false;
+        for key in &self.list {
+            let window = match key.window {
+                None => crate::ROOT_ID,
+                Some(element) => match element.node() {
+                    Some(node) => node,
+                    None => {
+                        self.unplaced = true;
+                        continue;
+                    }
+                },
+            };
+            if key.before_overlays {
+                priority.push(key.binding.in_window(window));
+            } else {
+                ordinary.push(key.binding.in_window(window));
+            }
+        }
+        ordinary.extend(overlay);
+        ordinary.extend(priority);
+        ordinary
     }
 
     /// Binding `id`'s keystroke as written and its handler.
