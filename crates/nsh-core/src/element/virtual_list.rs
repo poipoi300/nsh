@@ -93,6 +93,16 @@ pub trait ListLayout: Sized {
         })
     }
 
+    /// [`Self::follow_end`] while `threshold` is `Some`; `None` holds the
+    /// list where it is as its content grows, at its end too (TS:
+    /// `maintainScrollAtEnd={false}`, as a chat does while one of its rows
+    /// is shown full screen over it).
+    fn follow_end_while(self, threshold: impl IntoReactive<Option<Points>>) -> Self {
+        self.layout(threshold, |c, threshold: Option<Points>| {
+            c.follow_end = threshold.map(|threshold| threshold.0.max(0.0));
+        })
+    }
+
     /// Where the list rests (TS: `alignment`): [`ListAlignment::Bottom`]
     /// opens at the end and stays there as the content grows, the rows in
     /// reading order (a chat, GPUI's `ListAlignment::Bottom`). Rows keep

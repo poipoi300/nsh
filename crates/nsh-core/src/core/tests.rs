@@ -15350,6 +15350,100 @@ mod components {
         assert_eq!(scrolled(&c.commit().unwrap()), 0.0);
     }
 
+    /// [`Chat`] with a second button that holds the list still.
+    #[component]
+    fn HeldChat() -> impl IntoElement {
+        let tall = signal(false);
+        let held = signal(false);
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .h(px(10.0))
+                    .on_press(move |_: &()| tall.update(|t| *t = !*t)),
+            )
+            .child(
+                view()
+                    .h(px(10.0))
+                    .on_press(move |_: &()| held.update(|h| *h = !*h)),
+            )
+            .child(
+                virtual_list(20, move |at| {
+                    view().h(move || {
+                        px(if tall.get() && at.is_last() {
+                            120.0
+                        } else {
+                            40.0
+                        })
+                    })
+                })
+                .estimated_item_size(px(40.0))
+                .follow_end_while(move || (!held.get()).then_some(px(10.0)))
+                .flex_1(),
+            )
+    }
+
+    #[test]
+    fn a_held_virtual_list_stays_put_at_its_end_and_follows_again_once_let_go() {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<HeldChat>(|| ()));
+        let batch = c.commit().unwrap();
+        let list = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("a list");
+        let buttons: Vec<_> = batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let [grow, hold] = buttons[..] else {
+            panic!("two buttons: {buttons:?}");
+        };
+        let scrolled = |batch: Option<MountBatch>| -> f32 {
+            batch.map_or(0.0, |batch| {
+                batch
+                    .items
+                    .iter()
+                    .filter_map(|i| match i {
+                        MountItem::ScrollBy { id, dy, .. } if *id == list => Some(dy.0),
+                        _ => None,
+                    })
+                    .sum()
+            })
+        };
+        let press = |c: &mut Core<FakeEngine>, id| {
+            assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
+            c.commit()
+        };
+        // At its end (20 rows of 40 in 460 points), held: the last row grows
+        // by 80 and the list stays where it is.
+        c.set_scroll_offset(list, point(px(0.0), px(800.0 - 460.0)), 0);
+        assert!(c.commit().is_none(), "every row is bound already");
+        assert_eq!(scrolled(press(&mut c, hold)), 0.0);
+        assert_eq!(
+            scrolled(press(&mut c, grow)),
+            0.0,
+            "held, it does not follow"
+        );
+        // Let go at the end again: it follows the next growth.
+        assert_eq!(scrolled(press(&mut c, grow)), 0.0);
+        c.set_scroll_offset(list, point(px(0.0), px(800.0 - 460.0)), 1);
+        let _ = c.commit();
+        assert_eq!(scrolled(press(&mut c, hold)), 0.0);
+        assert_eq!(scrolled(press(&mut c, grow)), 80.0, "let go, it follows");
+    }
+
     thread_local! {
         /// How many times `Opened` was made on this thread.
         static SETUPS: Cell<u32> = const { Cell::new(0) };

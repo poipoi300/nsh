@@ -121,6 +121,9 @@ pub struct Screen {
     /// The item on the clipboard: its text, and the HTML written with it
     /// (`Clipboard.write`).
     clipboard: Option<ClipboardItem>,
+    /// The `data:` URI of the image on the clipboard (`Clipboard.writeImage`),
+    /// while no text has replaced it.
+    clipboard_image: Option<String>,
     /// Clipboard reads to answer: the request, and whether it asks only if
     /// the clipboard holds text.
     clipboard_reads: Vec<(u32, bool)>,
@@ -658,10 +661,14 @@ impl Screen {
         match command {
             Command::Dialog(dialog) => self.dialogs.push((**dialog).clone()),
             Command::SetClipboard(text) => self.set_clipboard(Some(text.clone())),
-            Command::SetClipboardItem(item) => self.clipboard = Some(item.clone()),
+            Command::SetClipboardItem(item) => {
+                self.clipboard = Some(item.clone());
+                self.clipboard_image = None;
+            }
             // An image replaces the text.
-            Command::SetClipboardImage(_) => {
+            Command::SetClipboardImage(uri) => {
                 self.clipboard = None;
+                self.clipboard_image = Some(uri.clone());
             }
             Command::ReadClipboard { id, has_only } => self.clipboard_reads.push((*id, *has_only)),
             Command::ReadClipboardImage { .. } => {
@@ -1427,7 +1434,14 @@ impl Screen {
         self.clipboard.as_ref()
     }
 
+    /// The image on the clipboard, as the `data:` URI the app wrote
+    /// (`Clipboard.writeImage`), until text replaces it.
+    pub fn clipboard_image(&self) -> Option<&str> {
+        self.clipboard_image.as_deref()
+    }
+
     pub(crate) fn set_clipboard(&mut self, text: Option<String>) {
+        self.clipboard_image = None;
         self.clipboard = text.map(|text| {
             let mut item = ClipboardItem::default();
             item.text = text;
@@ -2904,6 +2918,29 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_on_the_clipboard_is_kept_until_text_replaces_it() {
+        let mut screen = Screen::default();
+        screen.command(1, &Command::SetClipboard("before".into()));
+        screen.command(
+            1,
+            &Command::SetClipboardImage("data:image/png;base64,aGk=".into()),
+        );
+        assert_eq!(screen.clipboard(), None, "the image replaced the text");
+        assert_eq!(screen.clipboard_image(), Some("data:image/png;base64,aGk="));
+        screen.command(1, &Command::SetClipboard("after".into()));
+        assert_eq!(screen.clipboard_image(), None);
+        assert_eq!(screen.clipboard(), Some("after"));
+        screen.command(
+            1,
+            &Command::SetClipboardImage("data:image/png;base64,aGk=".into()),
+        );
+        let mut item = ClipboardItem::default();
+        item.text = "rich".into();
+        screen.command(1, &Command::SetClipboardItem(item));
+        assert_eq!(screen.clipboard_image(), None);
+    }
 
     /// A canvas over a pressable pad, both inside a plain container.
     fn canvas_screen() -> Screen {
