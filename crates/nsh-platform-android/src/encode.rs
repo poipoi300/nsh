@@ -783,6 +783,8 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     // the core rejects the calls first.
                     | Command::HostCall { .. }
                     | Command::HostPost { .. }
+                    // Android has no sandboxed guest document port.
+                    | Command::GuestPost { .. }
                     // No desktop web view controls (`Environment::webview_requests`):
                     // the core answers these first.
                     | Command::WebViewRequest(_)
