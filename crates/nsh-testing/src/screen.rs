@@ -2059,6 +2059,19 @@ impl Screen {
         (inside && receives != PointerEvents::BoxNone).then_some(id)
     }
 
+    /// The press listener a pointer reaches at this point in the anchor's window.
+    pub(crate) fn pressable_at(&self, at: Point<Points>, anchor: NodeId) -> Pick {
+        let hit = self.hit_pointer_at(at, anchor);
+        let Some(listener) = self.up_to(hit, |view| nsh_core::input::has_press(view.events)) else {
+            return Pick::None;
+        };
+        if self.disabled_from(hit, None) {
+            Pick::Disabled
+        } else {
+            Pick::One(listener)
+        }
+    }
+
     /// The view a press on the selector's match goes to: it, or its nearest
     /// pressable ancestor (a text inside a button); [`Pick::Disabled`] when
     /// it or a view on the way is disabled.
@@ -3008,6 +3021,34 @@ mod tests {
             screen.pressable(&Selector::parse("id:cell").unwrap()),
             Pick::One(6)
         );
+    }
+
+    #[test]
+    fn a_coordinate_press_respects_covers_disabled_views_and_press_down_listeners() {
+        let mut screen = Screen::default();
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            insert(1, 2),
+            frame(2, 0.0, 0.0, 100.0, 40.0),
+            create(4, ViewKind::View),
+            insert(1, 4),
+            frame(4, 0.0, 0.0, 50.0, 40.0),
+        ]));
+        screen
+            .nodes
+            .get_mut(&2)
+            .unwrap()
+            .events
+            .set(EventKind::PressDown, true);
+        let outside = nsh_core::geometry::point(Points(60.0), Points(10.0));
+        let inside = nsh_core::geometry::point(Points(10.0), Points(10.0));
+        assert_eq!(screen.pressable_at(outside, 2), Pick::One(2));
+        assert_eq!(screen.pressable_at(inside, 2), Pick::None);
+        let front = screen.nodes.get_mut(&4).unwrap();
+        front.events.set(EventKind::Press, true);
+        assert_eq!(screen.pressable_at(inside, 2), Pick::One(4));
+        screen.nodes.get_mut(&4).unwrap().disabled = true;
+        assert_eq!(screen.pressable_at(inside, 2), Pick::Disabled);
     }
 
     #[test]

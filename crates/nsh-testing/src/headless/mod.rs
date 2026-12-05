@@ -1878,6 +1878,15 @@ impl Headless {
             _ => at,
         };
         self.activate_window_of(id);
+        self.send_press_at(id, at, page)
+    }
+
+    fn send_press_at(
+        &mut self,
+        id: NodeId,
+        at: Point<Points>,
+        page: Option<Point<Points>>,
+    ) -> Result<(), String> {
         let path = self.screen.touch_path(id);
         if !path.is_empty() {
             self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
@@ -1890,6 +1899,28 @@ impl Headless {
             self.send_touch(id, nsh_core::TouchPhase::End, path, page);
         }
         self.done()
+    }
+
+    /// Clicks a point relative to the named view's top left. Hit testing
+    /// decides which view receives the press in that window.
+    pub fn click_at(&mut self, selector: &str, at: Point<Points>) -> Result<(), String> {
+        let parsed = Selector::parse(selector)?;
+        self.step(format!("clickAt({selector}, {}, {})", at.x.0, at.y.0));
+        self.input_with(InputModality::Pointer);
+        let anchor = self.picked(self.screen.view(&parsed), selector, "view")?;
+        let bounds = self
+            .screen
+            .bounds_in_root(anchor)
+            .ok_or_else(|| format!("`{selector}` has no bounds"))?;
+        let page = bounds.origin + at;
+        let pick = self.screen.pressable_at(page, anchor);
+        let id = self.picked(pick, selector, "press listener at that point")?;
+        let target = self
+            .screen
+            .bounds_in_root(id)
+            .ok_or_else(|| format!("press listener at `{selector}` has no bounds"))?;
+        self.activate_window_of(id);
+        self.send_press_at(id, page - target.origin, Some(page))
     }
 
     /// A press at `at` in `view` (else the view's center), in that view
