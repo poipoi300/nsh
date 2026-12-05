@@ -248,26 +248,10 @@ impl TextCorrection {
             corrected: corrected.to_owned(),
         })
     }
-
-    /// Legacy value-only reports cannot distinguish a skipped correction from
-    /// every possible replacement. Prefer the bound value on ties. Ignore
-    /// corrections superseded by a new binding value.
-    pub(crate) fn previous<'a>(&'a self, bound: &'a str, text: &str) -> &'a str {
-        if bound == self.corrected && edit_size(&self.raw, text) < edit_size(bound, text) {
-            &self.raw
-        } else {
-            bound
-        }
-    }
-}
-
-fn edit_size(before: &str, after: &str) -> usize {
-    let (removed, inserted) = splice(before, after);
-    before[removed].chars().count() + inserted.chars().count()
 }
 
 /// The smallest contiguous replacement that turns `before` into `after`.
-fn splice<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
+pub(crate) fn splice<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
     let prefix = before
         .chars()
         .zip(after.chars())
@@ -419,12 +403,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_only_edits_use_the_shorter_splice_only_while_its_correction_is_current() {
-        let edit = TextCorrection::new("1２", "12").unwrap();
-        assert_eq!(edit.previous("12", "1２3"), "1２");
-        assert_eq!(edit.previous("12", "123"), "12");
-        assert_eq!(edit.previous("12", "13"), "12");
-        assert_eq!(edit.previous("42", "1２3"), "42");
+    #[ignore = "overlapping edits and corrections need alignment within the corrected span"]
+    fn rebasing_a_digit_replacement_over_two_skipped_corrections_keeps_it_once() {
+        let first = TextCorrection::new("1２", "12").unwrap();
+        let second = rebase_edit(&first.raw, "1２a", &first.corrected);
+        assert!(!is_number_text(&normalize_number_text(&second)));
+        // The correction now spans "２a". Its splice cannot say that the
+        // corrected "2" corresponds to "２", so replay currently inserts an
+        // extra "2" when the next edit replaces just "２".
+        let edit = rebase_edit("1２a", "12a", "12");
+        assert_eq!(normalize_number_text(&edit), "12");
+    }
+
+    #[test]
+    fn unchanged_text_needs_no_native_correction() {
         assert!(TextCorrection::new("12", "12").is_none());
     }
 

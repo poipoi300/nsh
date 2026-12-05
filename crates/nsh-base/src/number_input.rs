@@ -235,11 +235,17 @@ impl Ctl {
         let native_correction = self.native_correction.replace(None);
         let before = self.text.get_untracked();
         let (normalized, before) = match native_correction {
-            Some(edit) if previous.unwrap_or_else(|| edit.previous(&before, typed)) == edit.raw => {
+            Some(edit) if previous == Some(edit.raw.as_str()) => {
                 // If Backspace erased only a rejected character that was still
                 // in the widget, the projected edit leaves the number intact.
                 let rebased = numeric::rebase_edit(&edit.raw, typed, &edit.corrected);
                 (numeric::normalize_number_text(&rebased), edit.corrected)
+            }
+            Some(edit) if previous.is_none() && correction.is_some() && before == edit.raw => {
+                // A value-only report cannot establish which text the widget
+                // edited. Keep the last accepted text if the binding is still
+                // showing the rejected text to force a correction.
+                (numeric::normalize_number_text(typed), edit.corrected)
             }
             _ => (numeric::normalize_number_text(typed), before),
         };

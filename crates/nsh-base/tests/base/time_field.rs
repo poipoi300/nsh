@@ -217,26 +217,70 @@ fn a_minute_digit_builds_on_an_edit_that_dropped_the_correction() {
 }
 
 #[test]
-fn text_only_minute_digits_survive_a_delayed_correction() {
-    for native_text in ["09:3035", "09:035"] {
-        let mut app = start(props());
-        app.press("text:30").unwrap();
-        app.press_key("3").unwrap();
-        let input = app.screen().id("label:Start time").unwrap();
-        app.wait_until("first correction", nsh_testing::WAIT, |screen| {
-            screen.input_text("label:Start time") == Ok(Some("09:03"))
-        })
-        .unwrap();
-        app.engine().control().dispatch_event(
-            input,
-            EventKind::ChangeText,
-            EventPayload::Text {
-                text: native_text.into(),
-                count: 2,
-            },
-        );
-        see(&mut app, "Log: 09:03:00 09:35:00");
-    }
+fn text_only_minute_digit_builds_on_the_formatted_time() {
+    let mut app = start(props());
+    app.press("text:30").unwrap();
+    app.press_key("3").unwrap();
+    let input = app.screen().id("label:Start time").unwrap();
+    app.wait_until("first correction", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Start time") == Ok(Some("09:03"))
+    })
+    .unwrap();
+    app.engine().control().dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "09:035".into(),
+            count: 2,
+        },
+    );
+    see(&mut app, "Log: 09:03:00 09:35:00");
+}
+
+#[test]
+fn text_only_range_deletion_after_a_skipped_correction_clears_the_minute() {
+    // The native widget still showed "09:303". Deleting the selected "30"
+    // leaves "09:3", which is also a deletion of one digit from "09:03".
+    let mut app = start(props());
+    app.press("text:30").unwrap();
+    app.press_key("3").unwrap();
+    app.wait_until("first correction", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Start time") == Ok(Some("09:03"))
+    })
+    .unwrap();
+    let field = app.screen().id("label:Start time").unwrap();
+    app.engine().control().dispatch_event(
+        field,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "09:3".into(),
+            count: 2,
+        },
+    );
+    see(&mut app, "Log: 09:03:00 09:00:00");
+}
+
+#[test]
+fn text_only_report_equal_to_the_prior_raw_text_can_insert_a_digit() {
+    let mut app = start(props());
+    app.press("text:30").unwrap();
+    app.press_key("3").unwrap();
+    app.wait_until("first correction", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Start time") == Ok(Some("09:03"))
+    })
+    .unwrap();
+    let field = app.screen().id("label:Start time").unwrap();
+    // Inserting "3" before "03" after the correction reproduces the old raw
+    // text. The matching raw string cannot be the baseline for this edit.
+    app.engine().control().dispatch_event(
+        field,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "09:303".into(),
+            count: 2,
+        },
+    );
+    see(&mut app, "Log: 09:03:00 09:33:00");
 }
 
 #[test]

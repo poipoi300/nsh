@@ -267,7 +267,6 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
     // The codes reported and not yet seen come back as `value`.
     let echoes = stored(Vec::<String>::new());
     let correction = stored(None::<Spawned<()>>);
-    let native_correction = stored(None::<crate::numeric::TextCorrection>);
     let focused = signal(false);
     let blink = Blink::new();
     let field_ref = element_ref();
@@ -312,19 +311,13 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         let before = field.get_untracked();
         let length = props.length.get_untracked() as usize;
         let shown = typed.get();
-        let pending = native_correction.replace(None);
-        let previous = previous.unwrap_or_else(|| {
-            pending
-                .as_ref()
-                .map_or(before.as_str(), |edit| edit.previous(&before, text))
-        });
+        let previous = previous.unwrap_or(&before);
         // Backspace before a correction lands can erase the rejected character
         // still in the widget. The digits in the code stay as they were.
         let previous: String = previous.chars().filter_map(digit).take(length).collect();
         let current: String = text.chars().filter_map(digit).collect();
         let (deleted, inserted) = diff(&previous, &current);
         let next = edit(&shown, deleted, inserted, length);
-        native_correction.replace(crate::numeric::TextCorrection::new(text, &next));
         if next != shown {
             typed.replace(next.clone());
             echoes.with(|echoes| {

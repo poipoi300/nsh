@@ -421,26 +421,57 @@ fn a_controlled_input_shows_the_apps_value() {
 }
 
 #[test]
-fn text_only_digit_after_a_rejected_letter_survives_a_delayed_correction() {
-    for native_text in ["12a3", "12３"] {
+fn text_only_full_width_digit_after_a_correction_is_normalized() {
+    let mut app = start(controlled(Some(12.0)));
+    app.type_text("label:Quantity", "a").unwrap();
+    assert_eq!(field(&app), "12");
+    let input = app.screen().id("label:Quantity").unwrap();
+    app.engine().control().dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "12３".into(),
+            count: 2,
+        },
+    );
+    app.wait_for("text:Changes 123").unwrap();
+    app.wait_until("corrected number", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Quantity") == Ok(Some("123"))
+    })
+    .unwrap();
+}
+
+#[test]
+fn text_only_invalid_replacements_keep_the_applied_correction() {
+    let mut changes = Vec::new();
+    for native_text in ["1a", "a", "12a3"] {
         let mut app = start(controlled(Some(12.0)));
         app.type_text("label:Quantity", "a").unwrap();
         assert_eq!(field(&app), "12");
+
         let input = app.screen().id("label:Quantity").unwrap();
-        app.engine().control().dispatch_event(
-            input,
-            EventKind::ChangeText,
-            EventPayload::Text {
-                text: native_text.into(),
-                count: 2,
-            },
+        let control = app.engine().control();
+        for (count, text) in [(2, native_text), (3, "124")] {
+            control.dispatch_event(
+                input,
+                EventKind::ChangeText,
+                EventPayload::Text {
+                    text: text.into(),
+                    count,
+                },
+            );
+        }
+        app.wait_for("text:Value 124").unwrap();
+        changes.push(
+            app.screen()
+                .texts()
+                .into_iter()
+                .find(|text| text.starts_with("Changes "))
+                .unwrap()
+                .to_owned(),
         );
-        app.wait_for("text:Changes 123").unwrap();
-        app.wait_until("corrected number", nsh_testing::WAIT, |screen| {
-            screen.input_text("label:Quantity") == Ok(Some("123"))
-        })
-        .unwrap();
     }
+    assert_eq!(changes, ["Changes 124", "Changes 124", "Changes 124"]);
 }
 
 #[test]
