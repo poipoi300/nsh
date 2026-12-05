@@ -1809,6 +1809,7 @@ impl InputState {
     /// Sets the text without reporting it, keeping the caret where it was
     /// (at the end if it was there).
     fn replace_text(&self, text: &str) {
+        // The edit baseline assumes AppKit stores the requested text verbatim.
         *self.known.borrow_mut() = text.to_owned();
         let editor = self.editor.borrow().clone();
         let old_len = editor.ns_text().length() as u32;

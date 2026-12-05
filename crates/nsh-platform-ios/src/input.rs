@@ -1243,6 +1243,7 @@ impl Input {
     }
 
     fn set_text(&mut self, text: &str) {
+        // The edit baseline assumes UIKit stores the requested text verbatim.
         self.known = text.to_owned();
         let text = NSString::from_str(text);
         match &self.editor {
