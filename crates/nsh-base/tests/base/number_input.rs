@@ -421,6 +421,59 @@ fn a_controlled_input_shows_the_apps_value() {
 }
 
 #[test]
+fn text_only_digit_after_a_rejected_letter_survives_a_delayed_correction() {
+    for native_text in ["12a3", "12３"] {
+        let mut app = start(controlled(Some(12.0)));
+        app.type_text("label:Quantity", "a").unwrap();
+        assert_eq!(field(&app), "12");
+        let input = app.screen().id("label:Quantity").unwrap();
+        app.engine().control().dispatch_event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: native_text.into(),
+                count: 2,
+            },
+        );
+        app.wait_for("text:Changes 123").unwrap();
+        app.wait_until("corrected number", nsh_testing::WAIT, |screen| {
+            screen.input_text("label:Quantity") == Ok(Some("123"))
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn an_applied_correction_does_not_turn_a_later_invalid_paste_into_a_digit() {
+    let mut app = start(controlled(Some(12.0)));
+    app.type_text("label:Quantity", "a").unwrap();
+    assert_eq!(field(&app), "12");
+
+    let input = app.screen().id("label:Quantity").unwrap();
+    let control = app.engine().control();
+    control.dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::TextEdit {
+            previous: "12".into(),
+            text: "12a3".into(),
+            count: 2,
+        },
+    );
+    control.dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::TextEdit {
+            previous: "12".into(),
+            text: "124".into(),
+            count: 3,
+        },
+    );
+    app.wait_for("text:Value 124").unwrap();
+    app.wait_for("text:Changes 124").unwrap();
+}
+
+#[test]
 fn a_following_app_keeps_what_the_user_types() {
     let mut app = start(controlled(Some(2.0)));
     // `2.` and `2.50` read as the app's 2 and 2.5: the text stays as typed.

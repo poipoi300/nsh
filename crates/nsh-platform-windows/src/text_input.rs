@@ -1247,13 +1247,17 @@ fn report_text(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     }
     let count = input.count.get() + 1;
     input.count.set(count);
-    input.reported_text.replace(text.clone());
+    let previous = input.reported_text.replace(text.clone());
     // Always reported: the engine keeps the text for layout and for
     // dropping stale values, whether JS listens or not.
     surface.event(
         view.id(),
         EventKind::ChangeText,
-        EventPayload::Text { text, count },
+        EventPayload::TextEdit {
+            previous,
+            text,
+            count,
+        },
     );
     true
 }
@@ -1442,7 +1446,6 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) {
 /// caret goes to the end of the new text.
 fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     if count < input.count.get() || input.text() == text {
-        input.reported_text.replace(text.to_owned());
         return;
     }
     let Some(e) = &input.editor else { return };

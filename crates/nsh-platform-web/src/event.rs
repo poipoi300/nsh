@@ -253,7 +253,20 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
                 ))
             }
         }
-        EventKind::ChangeText | EventKind::SubmitEditing => EventPayload::Text {
+        EventKind::ChangeText => {
+            let text = text("text");
+            let count = num("count") as u32;
+            if let Some(previous) = value.get("previous").and_then(|value| value.as_str()) {
+                EventPayload::TextEdit {
+                    previous: previous.to_owned(),
+                    text,
+                    count,
+                }
+            } else {
+                EventPayload::Text { text, count }
+            }
+        }
+        EventKind::SubmitEditing => EventPayload::Text {
             text: text("text"),
             count: num("count") as u32,
         },

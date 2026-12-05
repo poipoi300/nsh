@@ -235,6 +235,37 @@ pub(crate) fn rebase_edit(previous: &str, current: &str, corrected: &str) -> Str
     result
 }
 
+/// A pending correction from the widget's last report to the value bound to it.
+pub(crate) struct TextCorrection {
+    pub(crate) raw: String,
+    pub(crate) corrected: String,
+}
+
+impl TextCorrection {
+    pub(crate) fn new(raw: &str, corrected: &str) -> Option<Self> {
+        (raw != corrected).then(|| Self {
+            raw: raw.to_owned(),
+            corrected: corrected.to_owned(),
+        })
+    }
+
+    /// Legacy value-only reports cannot distinguish a skipped correction from
+    /// every possible replacement. Prefer the bound value on ties. Ignore
+    /// corrections superseded by a new binding value.
+    pub(crate) fn previous<'a>(&'a self, bound: &'a str, text: &str) -> &'a str {
+        if bound == self.corrected && edit_size(&self.raw, text) < edit_size(bound, text) {
+            &self.raw
+        } else {
+            bound
+        }
+    }
+}
+
+fn edit_size(before: &str, after: &str) -> usize {
+    let (removed, inserted) = splice(before, after);
+    before[removed].chars().count() + inserted.chars().count()
+}
+
 /// The smallest contiguous replacement that turns `before` into `after`.
 fn splice<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
     let prefix = before
@@ -386,6 +417,16 @@ fn decimals(x: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_only_edits_use_the_shorter_splice_only_while_its_correction_is_current() {
+        let edit = TextCorrection::new("1２", "12").unwrap();
+        assert_eq!(edit.previous("12", "1２3"), "1２");
+        assert_eq!(edit.previous("12", "123"), "12");
+        assert_eq!(edit.previous("12", "13"), "12");
+        assert_eq!(edit.previous("42", "1２3"), "42");
+        assert!(TextCorrection::new("12", "12").is_none());
+    }
 
     fn linear(min: f64, max: f64, step: f64) -> Range {
         Range::new(min, max, step, Scale::Linear)

@@ -1952,13 +1952,17 @@ impl Mounter {
             return;
         };
         input.count += 1;
-        input.known.clone_from(&text);
+        let previous = std::mem::replace(&mut input.known, text.clone());
         input.update_placeholder();
         let count = input.count;
         self.control.dispatch_event(
             id,
             EventKind::ChangeText,
-            EventPayload::Text { text, count },
+            EventPayload::TextEdit {
+                previous,
+                text,
+                count,
+            },
         );
     }
 

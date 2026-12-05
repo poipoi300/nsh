@@ -256,7 +256,7 @@ final class Native {
     static native void environment(long handle, float[] values, boolean dark, String locale, String timeZone,
             String languages, String regional);
 
-    static native void event(long handle, int id, int kind, String text, int count, float x, float y);
+    static native void event(long handle, int id, int kind, String text, int count, float x, float y, String previous);
 
     /**
      * A hardware key went down: whether the app's shortcuts ({@code nsh/keymap}) take it.

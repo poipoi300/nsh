@@ -53,3 +53,28 @@ mod events;
 mod fonts;
 mod hit_testing;
 mod lines;
+
+#[test]
+fn text_edit_payload_keeps_empty_previous_text_and_accepts_value_only_reports() {
+    use nsh_core::{EventKind, EventPayload};
+    use serde_json::json;
+
+    assert_eq!(
+        event::payload(
+            EventKind::ChangeText,
+            json!({ "previous": "", "text": "a", "count": 1 })
+        ),
+        Some(EventPayload::TextEdit {
+            previous: String::new(),
+            text: "a".into(),
+            count: 1
+        })
+    );
+    assert_eq!(
+        event::payload(EventKind::ChangeText, json!({ "text": "a", "count": 1 })),
+        Some(EventPayload::Text {
+            text: "a".into(),
+            count: 1
+        })
+    );
+}

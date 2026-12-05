@@ -211,9 +211,10 @@ final class InputBox extends FrameLayout implements Node {
                 try {
                     if (composingNow) syncComposition();
                     if (!text.equals(known)) {
+                        String previous = known;
                         known = text;
                         InputBox.this.count++;
-                        mounter.event(id, Native.CHANGE_TEXT, text, InputBox.this.count, 0, 0);
+                        mounter.textEdited(id, previous, text, InputBox.this.count);
                     }
                     if (!composingNow) syncComposition();
                 } finally {
@@ -685,10 +686,10 @@ final class InputBox extends FrameLayout implements Node {
         pendingText = null;
         if (count != this.count || text.contentEquals(edit.getText())) return;
         applying = true;
-        known = text;
         int selection = edit.getSelectionEnd();
         edit.setText(text);
-        edit.setSelection(Math.min(Math.max(selection, 0), text.length()));
+        known = edit.getText().toString();
+        edit.setSelection(Math.min(Math.max(selection, 0), known.length()));
         applying = false;
     }
 

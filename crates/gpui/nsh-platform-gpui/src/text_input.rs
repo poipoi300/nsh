@@ -144,6 +144,7 @@ pub(crate) struct InputState {
     size: Cell<(f32, f32)>,
     /// User edits reported to the engine.
     count: Cell<u32>,
+    reported_text: RefCell<String>,
     /// Selection as last reported (UTF-16).
     reported: Cell<(u32, u32)>,
     /// The caret as last reported, in the view.
@@ -194,6 +195,7 @@ impl InputState {
             content: Cell::new(None),
             size: Cell::new((0.0, 0.0)),
             count: Cell::new(0),
+            reported_text: RefCell::default(),
             reported: Cell::new((0, 0)),
             reported_caret: Cell::new(nsh_core::Bounds::default()),
             composed: RefCell::new(None),
@@ -1547,12 +1549,17 @@ fn after_edit(surface: &Surface, view: &NshView, input: &InputState, changed: bo
         let count = input.count.get() + 1;
         input.count.set(count);
         let text = input.model.borrow().text().to_owned();
+        let previous = input.reported_text.replace(text.clone());
         // Always reported: the engine keeps the text for layout and for
         // dropping stale values, whether JS listens or not.
         surface.event(
             view.id(),
             EventKind::ChangeText,
-            EventPayload::Text { text, count },
+            EventPayload::TextEdit {
+                previous,
+                text,
+                count,
+            },
         );
     }
     input.wake_caret();
@@ -1740,6 +1747,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
         return;
     }
     input.model.borrow_mut().set_text(text);
+    input.reported_text.replace(text.to_owned());
     input.relayout();
     if input.focused.get() {
         input.reveal();

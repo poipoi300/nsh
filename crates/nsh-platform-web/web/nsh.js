@@ -5814,9 +5814,10 @@ class Player {
   textChanged(el, field) {
     this.inputScrolled(el, field);
     if (field.value === field._known) return;
+    const previous = field._known;
     field._known = field.value;
     field._count++;
-    this.event(el._id, "onChangeText", { text: field.value, count: field._count });
+    this.event(el._id, "onChangeText", { previous, text: field.value, count: field._count });
   }
 
   compositionChanged(el, field, text) {
@@ -5956,8 +5957,8 @@ class Player {
       field._pending = [text, count];
       return;
     }
-    field._known = text;
     if (field.value !== text) field.value = text;
+    field._known = field.value;
   }
 
   op_ic([, id, x, y, w, h]) {

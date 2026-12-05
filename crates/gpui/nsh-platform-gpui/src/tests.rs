@@ -190,6 +190,7 @@ fn windows(cx: &mut TestAppContext) {
     a_button_ignores_modified_return_and_a_link_takes_it(cx);
     a_captured_key_release_is_kept_from_the_window(cx);
     compositions_are_reported_and_hold_values_until_they_end(cx);
+    edits_report_the_widget_text_after_skipped_and_applied_corrections(cx);
     menu_shortcuts_leave_a_focused_field_the_keys_it_uses(cx);
     presses_carry_where_the_pointer_was(cx);
     files_dropped_from_outside_reach_the_view_under_them(cx);
@@ -431,6 +432,42 @@ fn compositions_are_reported_and_hold_values_until_they_end(cx: &mut TestAppCont
     ime(&view, cx, |s| crate::text_input::char_input(s, "好"));
     assert_eq!(field_text(&view, cx).as_deref(), Some("held好"));
     wait_for(&view, cx, "compose ni|end|compose hao|change held好|end");
+}
+
+mod edit_history {
+    use nsh_core::{element::input, prelude::*};
+
+    #[component]
+    pub(super) fn EditHistory() -> impl IntoElement {
+        let field = signal("09:30".to_owned());
+        input()
+            .auto_focus(true)
+            .value(field)
+            .on_text_edit(move |previous, text| {
+                field.set(format!("{}>{text}", previous.unwrap_or("missing")));
+            })
+    }
+}
+
+fn edits_report_the_widget_text_after_skipped_and_applied_corrections(cx: &mut TestAppContext) {
+    let (view, cx) =
+        cx.add_window_view(|window, cx| AppView::new(AppOptions::default(), window, cx));
+    view.update(cx, |view, _| {
+        view.load(App::Rust(Root::of::<edit_history::EditHistory>()))
+    });
+    cx.update(|window, cx| window.focus(&view.focus_handle(cx), cx));
+    wait_for(&view, cx, "09:30");
+    ime(&view, cx, |surface| {
+        crate::text_input::char_input(surface, "3");
+        let field = crate::text_input::focused(surface).unwrap();
+        crate::text_input::value(&field, "stale", 0);
+        crate::text_input::char_input(surface, "5");
+    });
+    wait_for(&view, cx, "09:303>09:3035");
+    ime(&view, cx, |surface| {
+        crate::text_input::char_input(surface, "6")
+    });
+    wait_for(&view, cx, "09:303>09:3035>09:303>09:30356");
 }
 
 fn an_embedded_surface_takes_the_keyboard_when_its_app_focuses_a_field(cx: &mut TestAppContext) {

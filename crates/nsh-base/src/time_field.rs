@@ -424,6 +424,7 @@ pub(crate) fn field(
     // The value bound to the native field, including the correction sent
     // after an edit. The platform can still be ahead of this value.
     let text_now = signal(untracked(shown));
+    let native_correction = stored(None::<crate::numeric::TextCorrection>);
     let correction = stored(None::<Spawned<()>>);
     let echoes = stored(Vec::<String>::new());
     let focused = signal(false);
@@ -480,10 +481,15 @@ pub(crate) fn field(
             if let Some(task) = correction.replace(None) {
                 task.cancel();
             }
-            let (deleted, inserted) = match previous {
-                Some(before) => diff(before, text),
-                None => text_now.with_untracked(|before| diff(before, text)),
-            };
+            let pending = native_correction.replace(None);
+            let (deleted, inserted) = text_now.with_untracked(|bound| {
+                let previous = previous.unwrap_or_else(|| {
+                    pending
+                        .as_ref()
+                        .map_or(bound.as_str(), |edit| edit.previous(bound, text))
+                });
+                diff(previous, text)
+            });
             if inserted.is_empty() && deleted > 0 {
                 edit(&SegmentEditor::clear_segment);
             }
@@ -500,6 +506,7 @@ pub(crate) fn field(
             // run of its own, so the binding sends it even when the time is
             // the same.
             let now = untracked(shown);
+            native_correction.replace(crate::numeric::TextCorrection::new(text, &now));
             text_now.set(text.to_owned());
             let task = spawn(async move {
                 text_now.set(now.clone());

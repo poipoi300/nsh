@@ -389,7 +389,7 @@ impl Ctx {
         input.count.set(count);
         input.remember_undo_manager();
         let text = input.editor.borrow().text();
-        input.known.borrow_mut().clone_from(&text);
+        let previous = input.known.replace(text.clone());
         // A composition that starts or changes is reported before the text
         // holding it, one that ends after the text it committed, as
         // browsers order them.
@@ -403,7 +403,11 @@ impl Ctx {
         surface.event(
             view.id(),
             EventKind::ChangeText,
-            EventPayload::Text { text, count },
+            EventPayload::TextEdit {
+                previous,
+                text,
+                count,
+            },
         );
         if !composing {
             self.composition_changed();

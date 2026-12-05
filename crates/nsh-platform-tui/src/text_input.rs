@@ -30,6 +30,7 @@ pub(crate) struct EditContext<'a> {
 #[derive(Default)]
 pub(crate) struct Field {
     pub(crate) model: Model,
+    reported_text: String,
     pub(crate) content: Bounds<Points>,
     pub(crate) focused: bool,
     count: u32,
@@ -68,6 +69,7 @@ impl Field {
     pub(crate) fn set_value(&mut self, text: &str, count: u32) {
         if count >= self.count && text != self.model.text() {
             self.model.set_text(text);
+            text.clone_into(&mut self.reported_text);
             self.layout_key = None;
             self.goal_column = None;
         }
@@ -86,11 +88,14 @@ impl Field {
         if changed {
             self.layout_key = None;
             self.count = self.count.wrapping_add(1);
+            let text = self.model.text().to_owned();
+            let previous = std::mem::replace(&mut self.reported_text, text.clone());
             control.dispatch_event(
                 id,
                 EventKind::ChangeText,
-                EventPayload::Text {
-                    text: self.model.text().to_owned(),
+                EventPayload::TextEdit {
+                    previous,
+                    text,
                     count: self.count,
                 },
             );

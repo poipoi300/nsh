@@ -1339,7 +1339,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
 
 /// A native event. The payload depends on `kind` (`EventKind` order):
 /// scroll ends carry `(x, y)`, image loads `(width, height)`, errors
-/// `text`, text inputs `(text, count)`.
+/// `text`, text inputs `(text, count)` and edits also carry `previous`.
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_event(
     mut env: JNIEnv<'_>,
@@ -1351,17 +1351,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
     count: jint,
     x: jfloat,
     y: jfloat,
+    previous: JString<'_>,
 ) {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let Some(kind) = encode::kind_from(kind) else {
         return;
     };
-    let mut read_text = || -> String {
+    let mut read = |text: &JString<'_>| -> String {
         if text.is_null() {
             return String::new();
         }
-        env.get_string(&text).map(String::from).unwrap_or_default()
+        env.get_string(text).map(String::from).unwrap_or_default()
     };
     let payload = match kind {
         EventKind::ScrollEnd
@@ -1374,17 +1375,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_event(
             EventPayload::Image(size(DevicePixels(x as i32), DevicePixels(y as i32)))
         }
         EventKind::Error => EventPayload::Error {
-            message: read_text(),
+            message: read(&text),
         },
-        EventKind::ChangeText | EventKind::SubmitEditing => EventPayload::Text {
-            text: read_text(),
+        EventKind::ChangeText => EventPayload::TextEdit {
+            previous: read(&previous),
+            text: read(&text),
+            count: count as u32,
+        },
+        EventKind::SubmitEditing => EventPayload::Text {
+            text: read(&text),
             count: count as u32,
         },
         EventKind::AccessibilityAction => {
-            EventPayload::Map(vec![("actionName", PayloadValue::Str(read_text()))])
+            EventPayload::Map(vec![("actionName", PayloadValue::Str(read(&text)))])
         }
         EventKind::EditAction => {
-            EventPayload::Map(vec![("action", PayloadValue::Str(read_text()))])
+            EventPayload::Map(vec![("action", PayloadValue::Str(read(&text)))])
         }
         // Insets: x / y carry top / bottom, `count` packs left and right.
         EventKind::Insets => EventPayload::Map(vec![

@@ -330,6 +330,36 @@ fn a_paste_after_a_full_width_digit_does_not_replay_the_digit() {
 }
 
 #[test]
+fn text_only_paste_after_a_full_width_digit_keeps_the_digit_once() {
+    for native_text in ["1２34567", "1234567"] {
+        let mut app = start::<Uncontrolled>();
+        app.type_text("id:otp", "1").unwrap();
+        let input = app.screen().id("label:Code").unwrap();
+        app.engine().control().dispatch_event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: "1２".into(),
+                count: 2,
+            },
+        );
+        app.wait_until("first correction", nsh_testing::WAIT, |screen| {
+            screen.input_text("id:otp") == Ok(Some("12"))
+        })
+        .unwrap();
+        app.engine().control().dispatch_event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: native_text.into(),
+                count: 3,
+            },
+        );
+        see(&mut app, "Changes [1,12,123456]");
+    }
+}
+
+#[test]
 fn backspace_removes_the_last_digit() {
     let mut app = start::<Uncontrolled>();
     app.type_text("id:otp", "123").unwrap();

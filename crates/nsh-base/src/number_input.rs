@@ -162,7 +162,7 @@ struct Ctl {
     correction: Stored<Option<Spawned<()>>>,
     /// The native text and its correction, until the next edit tells us
     /// whether the platform applied the correction.
-    native_correction: Stored<Option<(String, String)>>,
+    native_correction: Stored<Option<numeric::TextCorrection>>,
     /// The number the field holds: the last it reported, or the app's.
     held: Stored<Option<f64>>,
     /// The app passed a number as `value`: it owns the value from then on
@@ -235,12 +235,11 @@ impl Ctl {
         let native_correction = self.native_correction.replace(None);
         let before = self.text.get_untracked();
         let (normalized, before) = match native_correction {
-            Some((raw, accepted)) if previous == Some(raw.as_str()) => {
-                let rebased = numeric::rebase_edit(&raw, typed, &accepted);
-                (numeric::normalize_number_text(&rebased), accepted)
-            }
-            Some((raw, accepted)) if correction.is_some() && before == raw => {
-                (numeric::normalize_number_text(typed), accepted)
+            Some(edit) if previous.unwrap_or_else(|| edit.previous(&before, typed)) == edit.raw => {
+                // If Backspace erased only a rejected character that was still
+                // in the widget, the projected edit leaves the number intact.
+                let rebased = numeric::rebase_edit(&edit.raw, typed, &edit.corrected);
+                (numeric::normalize_number_text(&rebased), edit.corrected)
             }
             _ => (numeric::normalize_number_text(typed), before),
         };
@@ -263,10 +262,8 @@ impl Ctl {
     /// takes the field's text first, then `text` in a run of its own, so
     /// the field gets it.
     fn show(self, typed: &str, text: String) {
-        if typed != text {
-            self.native_correction
-                .replace(Some((typed.to_owned(), text.clone())));
-        }
+        self.native_correction
+            .replace(numeric::TextCorrection::new(typed, &text));
         if text == typed || text != self.text.get_untracked() {
             self.text.set(text);
             return;

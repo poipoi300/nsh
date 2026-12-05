@@ -16,6 +16,38 @@ fn key(name: &str) -> Input {
     }
 }
 
+#[component]
+fn NativeEdits() -> impl IntoElement {
+    let value = signal("09:30".to_owned());
+    view().child(
+        nsh_core::element::input()
+            .auto_focus(true)
+            .value(value)
+            .on_text_edit(move |previous, text| {
+                value.set(format!("{}>{text}", previous.unwrap_or("missing")));
+            }),
+    )
+}
+
+#[test]
+fn edits_report_the_widget_text_after_skipped_and_applied_corrections() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(60, 4)).unwrap();
+    view.load(App::Rust(Root::of::<NativeEdits>())).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "09:30");
+    view.handle(key("End"));
+    view.handle(key("3"));
+    view.handle(key("5"));
+    draw_until(&mut view, &mut terminal, &rx, "09:303>09:3035");
+    view.handle(key("6"));
+    draw_until(
+        &mut view,
+        &mut terminal,
+        &rx,
+        "09:303>09:3035>09:303>09:30356",
+    );
+}
+
 /// Whether the focus mark covers `(x, y)`: a reversed label, or a bold,
 /// underlined one where the view is already a band.
 fn focus_marked(buffer: &ratatui_core::buffer::Buffer, x: u16, y: u16) -> bool {

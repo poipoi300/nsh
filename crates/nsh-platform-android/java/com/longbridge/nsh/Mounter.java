@@ -1931,7 +1931,7 @@ final class Mounter {
     /** Reports `onInsets` (dp): left / right packed in the count. */
     void insets(int id, float top, float right, float bottom, float left) {
         int packed = (Math.round(left) << 16) | (Math.round(right) & 0xffff);
-        Native.event(handle(), id, Native.INSETS, null, packed, top, bottom);
+        Native.event(handle(), id, Native.INSETS, null, packed, top, bottom, null);
     }
 
     void rootSize(int id, float w, float h, float top, float right, float bottom, float left) {
@@ -2830,9 +2830,17 @@ final class Mounter {
      * no app to tell, and the native side takes a live handle only.
      */
     void event(int id, int kind, String text, int count, float x, float y) {
+        event(id, kind, text, count, x, y, null);
+    }
+
+    void textEdited(int id, String previous, String text, int count) {
+        event(id, Native.CHANGE_TEXT, text, count, 0, 0, previous);
+    }
+
+    private void event(int id, int kind, String text, int count, float x, float y, String previous) {
         long handle = handle();
         if (handle == 0) return;
-        Native.event(handle, id, kind, text, count, x, y);
+        Native.event(handle, id, kind, text, count, x, y, previous);
     }
 
     void zoom(int id, float scale) {
