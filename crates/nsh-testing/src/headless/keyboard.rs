@@ -593,14 +593,11 @@ impl Headless {
         let Some(input) = self.screen.input_mut(id) else {
             return;
         };
+        let previous = input.text.clone();
         if input.text.pop().is_none() {
             return;
         }
-        input.count += 1;
-        let payload = EventPayload::Text {
-            text: input.text.clone(),
-            count: input.count,
-        };
+        let payload = input.edit_payload(previous);
         self.engine
             .control()
             .dispatch_event(id, EventKind::ChangeText, payload);

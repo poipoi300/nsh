@@ -442,7 +442,9 @@ pub(crate) fn layout(p: &EventPayload) -> Option<Cow<'_, Bounds<Points>>> {
 
 pub(crate) fn text(p: &EventPayload) -> Option<Cow<'_, str>> {
     match p {
-        EventPayload::Text { text, .. } => Some(Cow::Borrowed(text)),
+        EventPayload::Text { text, .. } | EventPayload::TextEdit { text, .. } => {
+            Some(Cow::Borrowed(text))
+        }
         _ => None,
     }
 }

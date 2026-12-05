@@ -13,7 +13,9 @@ use std::{
 
 use chrono::NaiveTime;
 use nsh_base::{HourCycle, TimeFieldSegmentEntry, TimeOfDay, TimePrecision, time_field};
-use nsh_core::{MountItem, NodeId, Size, element::Root, platform::Os, prelude::*};
+use nsh_core::{
+    EventKind, EventPayload, MountItem, NodeId, Size, element::Root, platform::Os, prelude::*,
+};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 
@@ -182,6 +184,35 @@ fn digits_fill_the_selected_segment_and_move_on() {
         if controlled {
             see(&mut app, "Value: 14:05:00");
         }
+    }
+}
+
+#[test]
+fn a_minute_digit_builds_on_an_edit_that_dropped_the_correction() {
+    for (previous, native_text, count) in [
+        ("09:303", "09:3035", 2),
+        ("09:303", "09:3035", 3), // GTK can coalesce multiple changed signals.
+        ("09:03", "09:035", 2),   // The first correction reached the widget.
+    ] {
+        let mut app = start(props());
+        app.press("text:30").unwrap();
+        app.press_key("3").unwrap();
+        app.wait_until("first correction", nsh_testing::WAIT, |screen| {
+            screen.input_text("label:Start time") == Ok(Some("09:03"))
+        })
+        .unwrap();
+
+        let field = app.screen().id("label:Start time").unwrap();
+        app.engine().control().dispatch_event(
+            field,
+            EventKind::ChangeText,
+            EventPayload::TextEdit {
+                previous: previous.into(),
+                text: native_text.into(),
+                count,
+            },
+        );
+        see(&mut app, "Log: 09:03:00 09:35:00");
     }
 }
 

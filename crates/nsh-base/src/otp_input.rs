@@ -304,19 +304,27 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
         frames: signal(Vec::new()),
     };
 
-    let changed = move |text: &str| {
+    let changed = move |previous: Option<&str>, text: &str| {
         if let Some(task) = correction.replace(None) {
             task.cancel();
         }
         let before = field.get_untracked();
-        let (deleted, inserted) = diff(&before, text);
+        let length = props.length.get_untracked() as usize;
         let shown = typed.get();
-        let next = edit(
-            &shown,
-            deleted,
-            inserted,
-            props.length.get_untracked() as usize,
-        );
+        let next = match previous {
+            Some(previous) => {
+                // Digits filtered out by a skipped correction were never
+                // in the code and deleting them must leave it alone.
+                let previous: String = previous.chars().filter_map(digit).take(length).collect();
+                let current: String = text.chars().filter_map(digit).collect();
+                let (deleted, inserted) = diff(&previous, &current);
+                edit(&shown, deleted, inserted, length)
+            }
+            _ => {
+                let (deleted, inserted) = diff(&before, text);
+                edit(&shown, deleted, inserted, length)
+            }
+        };
         if next != shown {
             typed.replace(next.clone());
             echoes.with(|echoes| {
@@ -450,7 +458,7 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 .disabled(props.disabled)
                 .optional_label(props.accessibility_label)
                 .value(move || field.get())
-                .on_change(move |text: &str| changed(text))
+                .on_text_edit(changed)
                 .on_selection_change(move |selection: &Selection| {
                     // The caret stays at the end: nothing is edited in the
                     // middle.

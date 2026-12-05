@@ -278,7 +278,9 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ])?,
         )])?,
         EventPayload::Error { message } => object([("message", Value::string(message)?)])?,
-        EventPayload::Text { text, .. } => object([("text", Value::string(text)?)])?,
+        EventPayload::Text { text, .. } | EventPayload::TextEdit { text, .. } => {
+            object([("text", Value::string(text)?)])?
+        }
         EventPayload::Touch(touch) => {
             let mut points = Vec::new();
             for p in &touch.points {

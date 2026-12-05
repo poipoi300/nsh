@@ -504,6 +504,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`Mounter.keyboardAligned`), the scroll to the input included.
 - **Controlled inputs**: each native edit carries an edit count; a `value` from JS is applied only if it is based on the latest
   edit, so a slow JS round trip can never overwrite newer typing (React Native's eventCount).
+  GTK reports both the previous and new widget text to Rust listeners that apply edits to a mask.
+  The previous text includes any typing made before a correction reached the widget.
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
   after it: setting a field's text ends its composition on every platform, so an app that uppercases or filters its
   value would otherwise commit the pinyin as typed (#170).

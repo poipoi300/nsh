@@ -160,6 +160,9 @@ struct Ctl {
     text: Signal<String>,
     /// The run that takes a refused edit back to the field's text.
     correction: Stored<Option<Spawned<()>>>,
+    /// The native text and its correction, until the next edit tells us
+    /// whether the platform applied the correction.
+    native_correction: Stored<Option<(String, String)>>,
     /// The number the field holds: the last it reported, or the app's.
     held: Stored<Option<f64>>,
     /// The app passed a number as `value`: it owns the value from then on
@@ -227,12 +230,23 @@ impl Ctl {
     /// The field's text changed: kept when it is a number or on the way to
     /// one (other keyboards' digits and signs made ASCII), else the field
     /// goes back to its text.
-    fn edit(self, typed: &str) {
-        if let Some(task) = self.correction.replace(None) {
+    fn edit(self, previous: Option<&str>, typed: &str) {
+        let correction = self.correction.replace(None);
+        let native_correction = self.native_correction.replace(None);
+        let before = self.text.get_untracked();
+        let (normalized, before) = match native_correction {
+            Some((raw, accepted)) if previous == Some(raw.as_str()) => {
+                let rebased = numeric::rebase_edit(&raw, typed, &accepted);
+                (numeric::normalize_number_text(&rebased), accepted)
+            }
+            Some((raw, accepted)) if correction.is_some() && before == raw => {
+                (numeric::normalize_number_text(typed), accepted)
+            }
+            _ => (numeric::normalize_number_text(typed), before),
+        };
+        if let Some(task) = correction {
             task.cancel();
         }
-        let normalized = numeric::normalize_number_text(typed);
-        let before = self.text.get_untracked();
         if !numeric::is_number_text(&normalized) {
             self.show(typed, before);
             return;
@@ -249,6 +263,10 @@ impl Ctl {
     /// takes the field's text first, then `text` in a run of its own, so
     /// the field gets it.
     fn show(self, typed: &str, text: String) {
+        if typed != text {
+            self.native_correction
+                .replace(Some((typed.to_owned(), text.clone())));
+        }
         if text == typed || text != self.text.get_untracked() {
             self.text.set(text);
             return;
@@ -374,6 +392,7 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
         readonly: props.readonly,
         text: signal(start.map(numeric::number_text).unwrap_or_default()),
         correction: stored(None),
+        native_correction: stored(None),
         held: stored(start),
         controlled: stored(controlled),
         pending: stored(None),
@@ -421,7 +440,7 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
             "decrement" => ctl.nudge(Nudge::Down),
             _ => {}
         })
-        .on_change(move |text: &str| ctl.edit(text))
+        .on_text_edit(move |previous, text| ctl.edit(previous, text))
         .on_focus(move || {
             focused.set(true);
             cx.emit(NumberInputEvent::Focus);

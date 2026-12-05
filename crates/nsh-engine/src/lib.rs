@@ -3830,7 +3830,11 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
             // The core tracks input text for layout and to recognize stale
             // values (from JS and from Rust components alike).
-            if let (EventKind::ChangeText, EventPayload::Text { text, count }) = (event, &payload) {
+            if let (
+                EventKind::ChangeText,
+                EventPayload::Text { text, count } | EventPayload::TextEdit { text, count, .. },
+            ) = (event, &payload)
+            {
                 state.core.input_changed(id, text, *count);
             }
             // The platform knows the caret in the input, the core where

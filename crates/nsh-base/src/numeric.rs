@@ -216,6 +216,46 @@ pub(crate) fn normalize_number_text(text: &str) -> String {
     }
 }
 
+/// Applies the new native edit to the text that would have been in the
+/// field if the previous rejected edit had already been corrected.
+pub(crate) fn rebase_edit(previous: &str, current: &str, corrected: &str) -> String {
+    let (correction, replacement) = splice(previous, corrected);
+    let (edit, inserted) = splice(previous, current);
+    let project = |offset| {
+        if offset < correction.start {
+            offset
+        } else if offset >= correction.end {
+            offset - correction.len() + replacement.len()
+        } else {
+            correction.start
+        }
+    };
+    let mut result = corrected.to_owned();
+    result.replace_range(project(edit.start)..project(edit.end), inserted);
+    result
+}
+
+/// The smallest contiguous replacement that turns `before` into `after`.
+fn splice<'a>(before: &str, after: &'a str) -> (std::ops::Range<usize>, &'a str) {
+    let prefix = before
+        .chars()
+        .zip(after.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    let suffix = before[prefix..]
+        .chars()
+        .rev()
+        .zip(after[prefix..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum::<usize>();
+    (
+        prefix..before.len() - suffix,
+        &after[prefix..after.len() - suffix],
+    )
+}
+
 /// Whether `text` is a number or on the way to one, as the user types it
 /// (`gpui-base`'s `MaskPattern::Number` without a group separator): digits
 /// with at most one decimal point and one sign, the sign first. The empty

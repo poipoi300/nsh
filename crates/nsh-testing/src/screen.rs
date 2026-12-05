@@ -409,7 +409,7 @@ pub enum Pick {
 #[derive(Debug, Default)]
 pub(crate) struct Input {
     pub(crate) text: String,
-    /// The edits reported so far ([`nsh_core::EventPayload::Text`]).
+    /// The edits reported so far ([`nsh_core::EventPayload::TextEdit`]).
     pub(crate) count: u32,
     pub(crate) config: Box<InputConfig>,
     /// What an input method composes in it (`app.compose`), at the end of
@@ -418,6 +418,17 @@ pub(crate) struct Input {
     /// Where its text goes in the view (inside padding and border); the
     /// whole view until the core says.
     pub(crate) content: Option<Bounds<Points>>,
+}
+
+impl Input {
+    pub(crate) fn edit_payload(&mut self, previous: String) -> nsh_core::EventPayload {
+        self.count += 1;
+        nsh_core::EventPayload::TextEdit {
+            previous,
+            text: self.text.clone(),
+            count: self.count,
+        }
+    }
 }
 
 /// Where a scroll view is, as its platform view keeps it.

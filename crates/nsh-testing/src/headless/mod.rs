@@ -1976,12 +1976,8 @@ impl Headless {
         if let Some(input) = self.screen.input_mut(id)
             && !input.text.is_empty()
         {
-            input.text.clear();
-            input.count += 1;
-            let payload = EventPayload::Text {
-                text: String::new(),
-                count: input.count,
-            };
+            let previous = std::mem::take(&mut input.text);
+            let payload = input.edit_payload(previous);
             self.engine
                 .control()
                 .dispatch_event(id, EventKind::ChangeText, payload);
@@ -2067,12 +2063,9 @@ impl Headless {
         if text.is_empty() {
             return;
         }
+        let previous = input.text.clone();
         input.text.push_str(&text);
-        input.count += 1;
-        let payload = EventPayload::Text {
-            text: input.text.clone(),
-            count: input.count,
-        };
+        let payload = input.edit_payload(previous);
         self.engine
             .control()
             .dispatch_event(id, EventKind::ChangeText, payload);
@@ -2220,12 +2213,9 @@ impl Headless {
         {
             return;
         }
+        let previous = input.text.clone();
         input.text.push(c);
-        input.count += 1;
-        let payload = EventPayload::Text {
-            text: input.text.clone(),
-            count: input.count,
-        };
+        let payload = input.edit_payload(previous);
         // Always reported: the engine keeps the text for layout and for
         // dropping stale values, whether JS listens or not.
         self.engine

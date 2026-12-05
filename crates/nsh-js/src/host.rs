@@ -569,12 +569,13 @@ impl Host {
                 let payload = match (event, payload) {
                     // `onChange({ value })`: the text, in one object as every
                     // event (`api-naming.md` "Payloads").
-                    (EventKind::ChangeText, EventPayload::Text { text, .. }) => {
-                        rquickjs::Object::new(cx.clone()).and_then(|o| {
-                            o.set("value", text.as_str())?;
-                            Ok(o.into_value())
-                        })
-                    }
+                    (
+                        EventKind::ChangeText,
+                        EventPayload::Text { text, .. } | EventPayload::TextEdit { text, .. },
+                    ) => rquickjs::Object::new(cx.clone()).and_then(|o| {
+                        o.set("value", text.as_str())?;
+                        Ok(o.into_value())
+                    }),
                     (_, EventPayload::Value(value)) => payload_value(&cx, value),
                     // `onContentSizeChange({ size })`.
                     (EventKind::ContentSizeChange, EventPayload::Map(fields)) => {
@@ -1468,7 +1469,9 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("size", pixels)?;
         }
         EventPayload::Error { message } => obj.set("message", message.as_str())?,
-        EventPayload::Text { text, .. } => obj.set("text", text.as_str())?,
+        EventPayload::Text { text, .. } | EventPayload::TextEdit { text, .. } => {
+            obj.set("text", text.as_str())?
+        }
         EventPayload::Touch(touch) => {
             obj.set(
                 "phase",

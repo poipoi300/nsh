@@ -75,9 +75,10 @@ impl Host for Runtime {
                     // `onChange({ value })` (`api-naming.md` "Payloads"), as
                     // nsh-js builds it.
                     match (event, payload) {
-                        (EventKind::ChangeText, EventPayload::Text { text, .. }) => {
-                            events::value(text)?
-                        }
+                        (
+                            EventKind::ChangeText,
+                            EventPayload::Text { text, .. } | EventPayload::TextEdit { text, .. },
+                        ) => events::value(text)?,
                         // `onContentSizeChange({ size })`.
                         (EventKind::ContentSizeChange, EventPayload::Map(_)) => {
                             events::wrap("size", events::payload(&self.bindings, payload)?)?

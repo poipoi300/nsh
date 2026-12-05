@@ -189,7 +189,7 @@ events! {
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
     Error = "onError": "An image failed to load (payload: [`EventPayload::Error`]).",
-    ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
+    ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::TextEdit`] or [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",
     Blur = "onBlur": "An input, or a view that takes presses, lost the keyboard focus.",
@@ -1255,13 +1255,25 @@ pub enum EventPayload {
         /// The message.
         message: String,
     },
-    /// The text of an input after an edit.
+    /// The text of an input on submit, or after an edit on platforms
+    /// that report only the new value.
     Text {
         /// The whole text.
         text: String,
         /// Number of edits the input has reported so far. A value set by JS
         /// based on an older edit is stale and must not overwrite newer
         /// typing.
+        count: u32,
+    },
+    /// A text change with the actual text in the native widget before
+    /// the edit (or before the first edit in a coalesced report).
+    TextEdit {
+        /// The native text before the edit, including any typing that
+        /// superseded an engine value before it could be applied.
+        previous: String,
+        /// The whole text after the edit.
+        text: String,
+        /// The edit count, as in [`Self::Text`].
         count: u32,
     },
     /// Touches (`onTouch`).

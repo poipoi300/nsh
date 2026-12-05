@@ -421,8 +421,8 @@ pub(crate) fn field(
     ));
     let shown =
         move || editor.with(|e| e.time.format(e.precision.format(e.hour_cycle)).to_string());
-    // What the native field holds: the time as it shows, or what the user
-    // just typed until it is taken back to that.
+    // The value bound to the native field, including the correction sent
+    // after an edit. The platform can still be ahead of this value.
     let text_now = signal(untracked(shown));
     let correction = stored(None::<Spawned<()>>);
     let echoes = stored(Vec::<String>::new());
@@ -476,12 +476,14 @@ pub(crate) fn field(
     // What the user typed into the native field goes to the segment.
     let typed = {
         let edit = edit.clone();
-        move |text: &str| {
+        move |previous: Option<&str>, text: &str| {
             if let Some(task) = correction.replace(None) {
                 task.cancel();
             }
-            let before = text_now.get_untracked();
-            let (deleted, inserted) = diff(&before, text);
+            let (deleted, inserted) = match previous {
+                Some(before) => diff(before, text),
+                None => text_now.with_untracked(|before| diff(before, text)),
+            };
             if inserted.is_empty() && deleted > 0 {
                 edit(&SegmentEditor::clear_segment);
             }
@@ -578,7 +580,7 @@ pub(crate) fn field(
         .disabled(config.disabled)
         .optional_label(config.accessibility_label)
         .value(move || text_now.get())
-        .on_change(move |text: &str| typed(text))
+        .on_text_edit(typed)
         .on_selection_change(move |selection: &Selection| {
             let end = utf16_len(&text_now.get_untracked());
             if (selection.start, selection.end) != (end, end) {

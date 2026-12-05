@@ -16,10 +16,10 @@ use super::{
     },
 };
 use crate::{
-    AudioSession, AutoCapitalize, AutoFill, Color, EventKind, HeaderSlot, Hsla, JsonValue,
-    KeyboardAppearance, KeyboardType, ModalAnimation, ModalPresentation, ModalProp, NativeProp,
-    OverlayProp, PasteBehavior, PasteEvent, Points, Prop, ResizeMode, ReturnKeyType, Rgba,
-    ScreenAnimation, ScreenProp, ScrollProp, Size, StatusBarSetting, SubmitBehavior, Tag,
+    AudioSession, AutoCapitalize, AutoFill, Color, EventKind, EventPayload, HeaderSlot, Hsla,
+    JsonValue, KeyboardAppearance, KeyboardType, ModalAnimation, ModalPresentation, ModalProp,
+    NativeProp, OverlayProp, PasteBehavior, PasteEvent, Points, Prop, ResizeMode, ReturnKeyType,
+    Rgba, ScreenAnimation, ScreenProp, ScrollProp, Size, StatusBarSetting, SubmitBehavior, Tag,
     WebSource,
     canvas::{
         CanvasFont, CanvasGradient, CanvasImage, CanvasOp, CanvasTextAlign, CanvasTextBaseline,
@@ -875,6 +875,20 @@ impl Input {
             EventKind::ChangeText,
             listener.into_listener(),
             events::text,
+        )
+    }
+
+    /// The text changed (the previous native text, when supplied by the
+    /// platform, and the new text). Used by inputs that correct native edits.
+    #[doc(hidden)]
+    pub fn on_text_edit(self, listener: impl Fn(Option<&str>, &str) + 'static) -> Self {
+        self.on(
+            EventKind::ChangeText,
+            move |payload: &EventPayload| match payload {
+                EventPayload::TextEdit { previous, text, .. } => listener(Some(previous), text),
+                EventPayload::Text { text, .. } => listener(None, text),
+                _ => {}
+            },
         )
     }
 

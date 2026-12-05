@@ -9,7 +9,7 @@
 //! own; a disabled or read-only input takes none of it.
 
 use nsh_base::number_input;
-use nsh_core::{Size, element::Root, platform::Os, prelude::*};
+use nsh_core::{EventKind, EventPayload, Size, element::Root, platform::Os, prelude::*};
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
@@ -164,6 +164,31 @@ fn typing_reports_the_number_and_keeps_the_text_on_the_way_to_one() {
     app.clear("label:Quantity").unwrap();
     app.wait_for("text:Value none").unwrap();
     assert!(app.shows("Changes -1, -1.5, none"));
+}
+
+#[test]
+fn a_digit_typed_before_an_invalid_letter_is_removed_is_kept() {
+    let mut app = start(controlled(Some(1.0)));
+    app.type_text("label:Quantity", "a").unwrap();
+    assert_eq!(field(&app), "1");
+
+    let input = app.screen().id("label:Quantity").unwrap();
+    for (previous, text, count, corrected) in [("1a", "1a2", 2, "12"), ("1a2", "1a23", 3, "123")] {
+        app.engine().control().dispatch_event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::TextEdit {
+                previous: previous.into(),
+                text: text.into(),
+                count,
+            },
+        );
+        app.wait_until("corrected number", nsh_testing::WAIT, |screen| {
+            screen.input_text("label:Quantity") == Ok(Some(corrected))
+        })
+        .unwrap();
+    }
+    app.wait_for("text:Changes 12, 123").unwrap();
 }
 
 #[test]

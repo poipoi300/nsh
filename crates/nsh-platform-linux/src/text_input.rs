@@ -16,10 +16,11 @@
 //! from JS based on an older count is stale and dropped, so fast typing
 //! is never overwritten. The report waits until the main loop is idle (or
 //! the input submits or loses the focus), so an edit GTK makes in steps
-//! reports its result once: a text view replaces a selection (a paste,
-//! undo, redo) by a deletion and an insertion, each a `changed` signal. Programmatic changes (JS values, swapping
-//! editors) report nothing. Lengths and offsets JS sees are UTF-16 units;
-//! GTK counts characters.
+//! reports its result once, with the text before its first change. A text
+//! view replaces a selection (a paste, undo, redo) by a deletion and an
+//! insertion, each a `changed` signal. Programmatic changes (JS values,
+//! swapping editors) report nothing. Lengths and offsets JS sees are
+//! UTF-16 units; GTK counts characters.
 //!
 //! Return follows the config's `submit()`: a single line `gtk::Text`
 //! reports it from its `activate` signal; in a multiline one whose return
@@ -211,6 +212,9 @@ pub(crate) struct InputState {
     content: Cell<Option<Bounds<Points>>>,
     /// User edits reported to the engine.
     count: Cell<u32>,
+    /// Text at the latest change report or applied engine value. During
+    /// a coalesced edit this is still the text before its first change.
+    reported_text: RefCell<String>,
     /// A change made here, not by the user, is being applied.
     applying: Cell<bool>,
     /// A clipped insertion (`maxLength`) is being applied.
@@ -350,12 +354,14 @@ impl Ctx {
             return;
         }
         let text = input.editor.borrow().text();
+        let previous = input.reported_text.replace(text.clone());
         // Always reported: the engine keeps the text for layout and for
         // dropping stale values, whether JS listens or not.
         surface.event(
             view.id(),
             EventKind::ChangeText,
-            EventPayload::Text {
+            EventPayload::TextEdit {
+                previous,
                 text,
                 count: input.count.get(),
             },
@@ -710,6 +716,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         configured: Cell::new(false),
         content: Cell::new(None),
         count: Cell::new(0),
+        reported_text: RefCell::new(String::new()),
         applying: Cell::new(false),
         clipping: Cell::new(false),
         key: Cell::new(None),
@@ -1589,6 +1596,7 @@ pub(crate) fn value(view: &NshView, text: &str, count: u32) {
         return;
     }
     input.replace_text(text);
+    input.reported_text.replace(input.editor.borrow().text());
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -1800,6 +1808,83 @@ fn clip_utf16(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_text_reports_which_correction_reached_the_widget() {
+        use std::sync::{Arc, Mutex};
+
+        use nsh_core::{element::input, prelude::*};
+        use nsh_engine::{EngineConfig, Root};
+
+        type Edits = Arc<Mutex<Vec<(String, String)>>>;
+
+        #[derive(Clone)]
+        struct Reports(Edits);
+
+        #[component]
+        fn RecordingInput() -> impl IntoElement {
+            let reports = engine_context::<Reports>().unwrap();
+            input()
+                .test_id("recording-input")
+                .value("01:30".to_owned())
+                .on_text_edit(move |previous, text| {
+                    reports
+                        .0
+                        .lock()
+                        .unwrap()
+                        .push((previous.unwrap().into(), text.into()));
+                })
+        }
+
+        crate::gtk_test::run(|| {
+            let surface = crate::gtk_test::surface();
+            let edits = Edits::default();
+            let mut config = EngineConfig::new(Root::of::<RecordingInput>());
+            config.context = config.context.with(Reports(edits.clone()));
+            surface.start(config);
+            let mut view = None;
+            assert!(crate::gtk_test::wait_until(|| {
+                view = surface
+                    .mounter
+                    .borrow()
+                    .views
+                    .values()
+                    .find(|view| {
+                        view.state().props.test_id.as_deref() == Some("recording-input")
+                            && view
+                                .state()
+                                .input
+                                .as_ref()
+                                .is_some_and(|input| input.editor.borrow().text() == "01:30")
+                    })
+                    .cloned();
+                view.is_some()
+            }));
+            let view = view.unwrap();
+            let input = view.state().input.clone().unwrap();
+            let Editor::Line(editor) = input.editor.borrow().clone() else {
+                panic!("expected a single-line editor");
+            };
+            let expect = |index, previous: &str, text: &str| {
+                assert!(crate::gtk_test::wait_until(
+                    || edits.lock().unwrap().len() > index
+                ));
+                assert_eq!(edits.lock().unwrap()[index], (previous.into(), text.into()));
+            };
+
+            editor.insert_text("3", &mut 5);
+            expect(0, "01:30", "01:303");
+
+            editor.insert_text("5", &mut 6);
+            value(&view, "01:03", 1);
+            expect(1, "01:303", "01:3035");
+
+            value(&view, "01:35", 2);
+            editor.insert_text("1", &mut 5);
+            editor.insert_text("2", &mut 6);
+            expect(2, "01:35", "01:3512");
+        });
+    }
 
     #[test]
     fn line_boxes() {

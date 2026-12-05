@@ -308,6 +308,28 @@ fn full_width_digits_are_taken_as_ascii_digits() {
 }
 
 #[test]
+fn a_paste_after_a_full_width_digit_does_not_replay_the_digit() {
+    let mut app = start::<Uncontrolled>();
+    app.type_text("id:otp", "1２").unwrap();
+    app.wait_until("first correction", nsh_testing::WAIT, |screen| {
+        screen.input_text("id:otp") == Ok(Some("12"))
+    })
+    .unwrap();
+
+    let input = app.screen().id("label:Code").unwrap();
+    app.engine().control().dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::TextEdit {
+            previous: "1２".into(),
+            text: "1２34567".into(),
+            count: 3,
+        },
+    );
+    see(&mut app, "Changes [1,12,123456]");
+}
+
+#[test]
 fn backspace_removes_the_last_digit() {
     let mut app = start::<Uncontrolled>();
     app.type_text("id:otp", "123").unwrap();
