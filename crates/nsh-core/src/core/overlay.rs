@@ -1210,20 +1210,22 @@ impl<M: TextEngine> Core<M> {
 
     /// Escape: the top shown overlay that is a hint hides (it asks to,
     /// [`HintReason::Escape`]), else `onCancel` of the top overlay
-    /// listening to it.
-    pub(super) fn overlay_escape(&mut self) {
+    /// listening to it. An interaction's shortcut limits dismissal to
+    /// the window where the interaction was bound.
+    pub(super) fn overlay_escape(&mut self, window: Option<NodeId>) {
         let top = self.overlays.iter().rev().copied().find(|&k| {
             self.overlay(k).is_some_and(|s| {
                 s.host.is_some()
                     && (s.config.hint.is_some()
                         || self.nodes[k as usize].events.contains(EventKind::Cancel))
+                    && window.is_none_or(|window| self.key_window(k) == window)
             })
         });
         let Some(key) = top else {
             return;
         };
         if self.overlay(key).is_some_and(|s| s.config.hint.is_none()) {
-            self.overlay_cancel();
+            self.emit_overlay_cancel(key);
             return;
         }
         let state = self.overlay_mut(key).expect("overlay");
@@ -1247,13 +1249,16 @@ impl<M: TextEngine> Core<M> {
         let Some(key) = top else {
             return false;
         };
-        let id = self.nodes[key as usize].id;
+        self.emit_overlay_cancel(key);
+        true
+    }
+
+    fn emit_overlay_cancel(&mut self, key: Key) {
         self.events.push(crate::element::JsEvent::Event(
-            id,
+            self.nodes[key as usize].id,
             EventKind::Cancel,
             EventPayload::None,
         ));
-        true
     }
 
     /// A touch on the surface: `onPressOutside` of the shown overlays

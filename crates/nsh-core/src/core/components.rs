@@ -6672,16 +6672,19 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_escape();
+                    self.overlay_escape(None);
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
                 // A binding removed since the platform matched it.
-                if let Some((text, handler)) = found {
+                if let Some((text, handler, overlay_window)) = found {
                     let result = caught(|| handler(&text, code));
                     self.apply_actions();
                     if let Err(message) = result {
                         log::error!(target: "js", "a keyboard shortcut failed: {message}");
+                    }
+                    if let Some(window) = overlay_window {
+                        self.overlay_escape(Some(window));
                     }
                 }
                 true

@@ -1684,7 +1684,8 @@ pub fn on_key_with_code(
 
 /// Captures Escape in the current window while the current owner lives,
 /// before focused editors or overlays. Bind this for a transient
-/// interaction such as a drag so Escape cancels it first.
+/// interaction such as a drag so Escape cancels it first, then dismisses
+/// the top cancellable overlay or hint as usual.
 pub fn on_escape_before_overlays(handler: impl Fn() + 'static) {
     bind_key(
         "escape",

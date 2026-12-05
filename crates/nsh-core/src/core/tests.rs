@@ -28881,9 +28881,9 @@ fn touch_down(path: Vec<NodeId>) -> EventPayload {
 }
 
 #[test]
-fn active_interaction_handles_escape_before_the_overlay() {
+fn active_interaction_and_overlay_handle_one_escape_in_order() {
     use crate::{
-        element::Root,
+        element::{Root, desktop::window as app_window},
         keymap::{KeyMatch, Keystroke},
         prelude::*,
     };
@@ -28892,6 +28892,7 @@ fn active_interaction_handles_escape_before_the_overlay() {
     fn EscapeDuringDrag() -> impl IntoElement {
         let dragging = signal(true);
         let covered = signal(true);
+        on_key("f1", |_| {});
         effect(move || {
             if dragging.get() {
                 on_escape_before_overlays(move || dragging.set(false));
@@ -28900,22 +28901,74 @@ fn active_interaction_handles_escape_before_the_overlay() {
         view()
             .child(text(move || format!("Dragging: {}", dragging.get())))
             .child(when(covered, move || {
-                overlay().on_cancel(move || covered.set(false))
+                overlay().on_cancel(move || {
+                    assert!(
+                        !dragging.get_untracked(),
+                        "the interaction handles Escape first"
+                    );
+                    covered.set(false);
+                })
             }))
+            .child(text(move || format!("Covered: {}", covered.get())))
+            .child(
+                app_window()
+                    .id("other")
+                    .content(|| overlay().on_cancel(|| {})),
+            )
     }
 
     let mut core = core();
+    core.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Linux,
+        ..Default::default()
+    });
     core.set_viewport(size(px(400.0), px(400.0)));
     core.mount_root(&Root::of::<EscapeDuringDrag>());
     core.commit();
+    let overlay_windows: Vec<_> = core
+        .overlays
+        .iter()
+        .filter(|&&key| core.overlay(key).is_some_and(|state| state.host.is_some()))
+        .map(|&key| core.key_window(key))
+        .collect();
+    let [main, other] = overlay_windows.as_slice() else {
+        panic!("expected two open overlays, got {overlay_windows:?}");
+    };
+    assert_eq!(*main, ROOT_ID);
+    assert_ne!(*other, ROOT_ID);
+    let key_command = |id| EventPayload::Value(PayloadValue::Number(f64::from(id)));
+    let ordinary = core
+        .keymap()
+        .find(Keystroke::parse_with("f1", false).unwrap(), false, false)
+        .fired()
+        .expect("the ordinary shortcut is bound");
+    assert!(core.component_event(ROOT_ID, EventKind::KeyCommand, &key_command(ordinary)));
+    assert!(
+        !js_events(&mut core)
+            .iter()
+            .any(|(_, event, _)| *event == EventKind::Cancel)
+    );
+
     let escape = Keystroke::parse_with("escape", false).unwrap();
     let KeyMatch::Fire(binding) = core.keymap().find(escape, true, false) else {
         panic!("Escape should be bound while editing");
     };
     assert_ne!(binding, overlay::ESCAPE_BINDING);
-    let key_command = |id| EventPayload::Value(PayloadValue::Number(f64::from(id)));
     assert!(core.component_event(ROOT_ID, EventKind::KeyCommand, &key_command(binding)));
-    assert_eq!(views::texts(&core.commit().unwrap()), ["Dragging: false"]);
+    let events = js_events(&mut core);
+    let cancelled_windows: Vec<_> = events
+        .iter()
+        .filter(|(_, kind, _)| *kind == EventKind::Cancel)
+        .map(|(id, _, _)| core.key_window(core.key(*id).unwrap()))
+        .collect();
+    assert_eq!(cancelled_windows, [ROOT_ID]);
+    for (id, kind, payload) in events {
+        core.component_event(id, kind, &payload);
+    }
+    assert_eq!(
+        views::texts(&core.commit().unwrap()),
+        ["Dragging: false", "Covered: false"]
+    );
     assert_eq!(
         core.keymap().find(escape, true, false),
         KeyMatch::Fire(overlay::ESCAPE_BINDING)
@@ -43992,6 +44045,7 @@ mod window_hit_geometry {
         let transformed_child = element_ref();
         let rotated = element_ref();
         let flat = element_ref();
+        let tilted = element_ref();
         let slop = element_ref();
         let box_only_child = element_ref();
         let box_none = element_ref();
@@ -44024,6 +44078,10 @@ mod window_hit_geometry {
             ("rotated_corner", rotated, 198.0, 291.0),
             ("old_rotation_slot", rotated, 215.0, 270.0),
             ("flat_unhittable", flat, 315.0, 280.0),
+            // At x 100 the projected y range is about 318..379, versus
+            // 312..368 after the tilt alone and 300..380 before the tilt.
+            ("perspective_near_edge", tilted, 100.0, 374.0),
+            ("perspective_far_edge", tilted, 100.0, 315.0),
             ("inside_slop", slop, 7.0, 270.0),
             ("outside_slop", slop, 4.0, 270.0),
             ("box_only_blocks_child", box_only_child, 68.0, 270.0),
@@ -44201,6 +44259,22 @@ mod window_hit_geometry {
                     .h(px(20.0))
                     .invisible(),
             )
+            .child(
+                view()
+                    .absolute()
+                    .left(px(60.0))
+                    .top(px(300.0))
+                    .w(px(80.0))
+                    .h(px(80.0))
+                    .perspective(px(100.0))
+                    .child(
+                        view()
+                            .element_ref(&tilted)
+                            .w_full()
+                            .h_full()
+                            .rotate_x(deg(45.0)),
+                    ),
+            )
             .child(run_queries(queries, result))
             .child(text(move || result.get()).absolute().top(px(380.0)))
     }
@@ -44239,7 +44313,7 @@ mod window_hit_geometry {
             .map(|(_, n)| n.text.clone())
             .filter(|text| text.contains(':'))
             .collect();
-        let expected = "transform_drawn_over:false transform_layout_slot:true nested_cover:false nested_inner:true nested_outer_owner:false nested_uncovered:true scroll_visible:true scroll_clipped_below:false scroll_unscrolled_slot:false edge_left_top:true edge_inner_corner:true edge_right:false edge_bottom:false edge_before_left:false scaled_around_top_left:true outside_scaled_box:false nested_transformed_child:true old_child_slot:false rotated_corner:true old_rotation_slot:false flat_unhittable:false inside_slop:true outside_slop:false box_only_blocks_child:false box_none_passes_through:false box_none_allows_child:true hidden_passes_through:true ";
+        let expected = "transform_drawn_over:false transform_layout_slot:true nested_cover:false nested_inner:true nested_outer_owner:false nested_uncovered:true scroll_visible:true scroll_clipped_below:false scroll_unscrolled_slot:false edge_left_top:true edge_inner_corner:true edge_right:false edge_bottom:false edge_before_left:false scaled_around_top_left:true outside_scaled_box:false nested_transformed_child:true old_child_slot:false rotated_corner:true old_rotation_slot:false flat_unhittable:false perspective_near_edge:true perspective_far_edge:false inside_slop:true outside_slop:false box_only_blocks_child:false box_none_passes_through:false box_none_allows_child:true hidden_passes_through:true ";
         assert!(
             texts.iter().any(|t| t == expected),
             "got {texts:?}\nexpected {expected}"

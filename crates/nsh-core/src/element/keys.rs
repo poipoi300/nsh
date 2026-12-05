@@ -8,7 +8,7 @@
 
 use std::rc::Rc;
 
-use crate::keymap::KeyBinding;
+use crate::{NodeId, ROOT_ID, keymap::KeyBinding};
 
 /// A view's shortcut handler: it gets the keystroke as written and the physical code.
 pub(crate) type KeyHandler = Rc<dyn Fn(&str, &str)>;
@@ -26,6 +26,14 @@ pub(crate) struct ViewKey {
     before_overlays: bool,
     pub(crate) text: Rc<str>,
     pub(crate) handler: KeyHandler,
+}
+
+impl ViewKey {
+    fn window_id(&self) -> Option<NodeId> {
+        self.window
+            .as_ref()
+            .map_or(Some(ROOT_ID), super::ElementRef::node)
+    }
 }
 
 /// The views' bindings, oldest first (the newest that may fire wins).
@@ -78,15 +86,9 @@ impl ViewKeys {
         let mut priority = Vec::new();
         self.unplaced = false;
         for key in &self.list {
-            let window = match key.window {
-                None => crate::ROOT_ID,
-                Some(element) => match element.node() {
-                    Some(node) => node,
-                    None => {
-                        self.unplaced = true;
-                        continue;
-                    }
-                },
+            let Some(window) = key.window_id() else {
+                self.unplaced = true;
+                continue;
             };
             if key.before_overlays {
                 priority.push(key.binding.in_window(window));
@@ -99,11 +101,16 @@ impl ViewKeys {
         ordinary
     }
 
-    /// Binding `id`'s keystroke as written and its handler.
-    pub(crate) fn handler(&self, id: u32) -> Option<(Rc<str>, KeyHandler)> {
-        self.list
-            .iter()
-            .find(|k| k.binding.id == id)
-            .map(|k| (k.text.clone(), k.handler.clone()))
+    /// A binding's keystroke, handler and the window where Escape continues
+    /// to the overlay after an active interaction.
+    pub(crate) fn handler(&self, id: u32) -> Option<(Rc<str>, KeyHandler, Option<NodeId>)> {
+        self.list.iter().find(|k| k.binding.id == id).map(|k| {
+            let overlay_window = if k.before_overlays {
+                k.window_id()
+            } else {
+                None
+            };
+            (k.text.clone(), k.handler.clone(), overlay_window)
+        })
     }
 }
