@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -186,6 +187,87 @@ for (const viewport of [false, true]) {
           '--allow-file-access-from-files', '--window-size=640,480', '--virtual-time-budget=3000',
           '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
           { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
+        assert.equal(result.match(/data-result="([^"]*)"/)?.[1], 'passed');
+      } finally { await rm(dir, { recursive: true, force: true }); }
+    });
+}
+
+for (const viewport of [false, true]) {
+  test(`a closing ${viewport ? 'viewport' : 'container'} modal lets presses through while it animates`,
+    { skip: !chromium }, async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'nsh-modal-exit-'));
+      try {
+        const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
+        const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { Player };').toString('base64');
+        const html = `<!doctype html><style>html,body{margin:0}#app{width:320px;height:240px}</style>
+          <div id="app"></div><button id="outside">Host action</button><script type="module">
+          import { Player } from '${module}';
+          const check = (ok, message) => { if (!ok) throw Error(message); };
+          try {
+            const p = new Player(document.querySelector('#app'), { dialogs:${viewport ? "'viewport'" : 'undefined'}, history:false });
+            p.size = [320,240];
+            const events = [];
+            p.event = (id, name) => events.push([id, name]);
+            p.call = () => {};
+            Object.assign(p.root, { _id:1, _kind:'root', _events:new Set(), _animation:{} }); p.views.set(1, p.root);
+            p.apply([['c',2,'view'],['i',1,2,null],['f',2,0,0,320,240]]);
+            const page = p.view(2);
+            const trigger = document.createElement('button'), action = document.createElement('button');
+            trigger.textContent = 'Open palette'; action.textContent = 'Page action';
+            page.append(trigger, action);
+            let presses = 0;
+            action.onclick = () => presses++;
+            const rect = action.getBoundingClientRect();
+            const hit = () => document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            const outside = document.querySelector('#outside');
+
+            trigger.focus();
+            p.apply([['c',10,'modal'],['i',2,10,null],['mc',10,'none',false]]);
+            const modal = p.view(10);
+            const input = document.createElement('input');
+            modal.append(input);
+            input.focus();
+            action.focus();
+            check(page.inert && document.activeElement === input, 'the open modal lost its focus scope');
+            check(modal.contains(hit()), 'the open modal let a press reach the page');
+            check(outside.inert === p.viewportDialogs, 'host page lock while open');
+
+            // The app starts its own exit before it removes the modal from the batch.
+            const animation = modal.animate([{opacity:1},{opacity:0}], {duration:200});
+            animation.pause();
+            animation.currentTime = 50;
+            p.apply([['mc',10,'none',false,true]]);
+            check(modal.isConnected && modal.inert && !page.inert, 'the page stayed inert during the exit');
+            check(!outside.inert, 'the host page stayed inert during the exit');
+            check(document.activeElement === trigger, 'focus did not return at the start of the exit');
+            check(hit() === action, 'the exiting modal covered the page action');
+            hit().click();
+            check(presses === 1, 'the page action did not receive the press');
+            check(!events.some(([, name]) => name === 'onDismiss'), 'dismissal was reported before unmount');
+
+            // A reversed exit gets the same scope back, even though there is no new insert.
+            p.apply([['mc',10,'none',false,false]]);
+            check(page.inert && !modal.inert && document.activeElement === input, 'reopening did not restore the modal trap');
+            p.apply([['c',20,'modal'],['i',10,20,null],['mc',20,'none',false]]);
+            const nested = p.view(20);
+            p.apply([['mc',20,'none',false,true]]);
+            check(nested.inert && !modal.inert && page.inert, 'closing a nested modal released the page');
+            check(document.activeElement === input, 'focus did not return to the parent modal');
+            p.apply([['r',20]]);
+
+            p.apply([['mc',10,'none',false,true]]);
+            action.focus();
+            p.apply([['r',10]]);
+            check(document.activeElement === action, 'unmount stole focus back from the page');
+            animation.cancel();
+            document.body.dataset.result = 'passed';
+          } catch(e) { document.body.dataset.result = 'failed: ' + e.message; }
+          </script>`;
+        await writeFile(join(dir, 'index.html'), html);
+        const result = execFileSync(chromium, ['--headless', '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu',
+          '--window-size=640,480', '--virtual-time-budget=1000',
+          '--user-data-dir=' + join(dir, 'profile'), '--dump-dom', pathToFileURL(join(dir, 'index.html')).href],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000, maxBuffer: 1024 * 1024 });
         assert.equal(result.match(/data-result="([^"]*)"/)?.[1], 'passed');
       } finally { await rm(dir, { recursive: true, force: true }); }
     });

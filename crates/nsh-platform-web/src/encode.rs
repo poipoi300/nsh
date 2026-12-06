@@ -1387,6 +1387,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .num(*id)
                 .str(enum_name(&config.animation))
                 .bool(config.close_on_escape)
+                .bool(config.closing)
                 .end();
         }
         MountItem::NativeProps { id, props } => match props {

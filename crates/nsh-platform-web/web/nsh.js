@@ -6143,10 +6143,13 @@ class Player {
   }
 
 
-  /** The newest modal that is presented and not leaving. */
+  activeModals() {
+    return [...this.root.children].filter((el) => el._kind === "modal" && !el._leaving && !el._modal?.closing);
+  }
+
+  /** The newest modal that still owns input. */
   topModal() {
-    const modals = [...this.root.children].filter((el) => el._kind === "modal" && !el._leaving);
-    return modals[modals.length - 1] ?? null;
+    return this.activeModals().at(-1) ?? null;
   }
 
   /** Whether stack `el` shows: in the tree, visible, and laid out with a
@@ -6348,7 +6351,7 @@ class Player {
   }
 
   backDepth() {
-    let depth = [...this.root.children].filter((el) => el._kind === "modal" && !el._leaving).length;
+    let depth = this.activeModals().length;
     for (const el of this.views.values()) {
       if (el._kind === "stack" && this.stackShown(el)) {
         depth += Math.max(0, this.screensOf(el).length - 1);
@@ -6583,11 +6586,15 @@ class Player {
 
   // Modals
 
-  op_mc([, id, animation, closeOnEscape]) {
+  op_mc([, id, animation, closeOnEscape, closing = false]) {
     const el = this.view(id);
     if (!el) return;
-    el._modal = { animation, closeOnEscape };
-    if (el.isConnected && !el._leaving) this.placeModal(el);
+    const wasClosing = el._modal?.closing ?? false;
+    el._modal = { animation, closeOnEscape, closing };
+    if (el.isConnected && !el._leaving) {
+      this.placeModal(el);
+      if (closing !== wasClosing) this.modalClosingChanged(el, closing);
+    }
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
     if (el._entering) {
@@ -6595,6 +6602,29 @@ class Player {
       el.style.opacity = "";
       this.hideModal(el, this.modalMotion(el));
     }
+  }
+
+  /** An app-owned exit keeps the layer mounted, and can be reversed. */
+  modalClosingChanged(el, closing) {
+    const focus = document.activeElement;
+    const restoreFocus = closing && !el.inert;
+    if (closing) {
+      el._focusOnReopen = el.contains(focus) ? focus : null;
+    } else if (el === this.topModal() && !this.dialogs?.length) {
+      el._restoreFocus = focus !== document.body && this.root.contains(focus) ? focus : null;
+    }
+    this.scopeFocus();
+    this.syncHistorySoon();
+    if (restoreFocus) this.restoreModalFocus(el);
+    const reopen = el._focusOnReopen;
+    if (!closing && !el.inert && reopen && el.contains(reopen)) {
+      reopen.focus({ preventScroll: true });
+    }
+  }
+
+  restoreModalFocus(el) {
+    const restore = el._restoreFocus;
+    if (restore?.isConnected && !restore.closest("[inert]")) restore.focus({ preventScroll: true });
   }
 
   /** Sizes presented modal `el` to the root (a transparent layer over it,
@@ -6649,8 +6679,8 @@ class Player {
     // The focus leaves the views under it, and comes back when it closes.
     const focus = document.activeElement;
     el._restoreFocus = focus !== document.body && this.root.contains(focus) ? focus : null;
-    el._restoreFocus?.blur();
-    el.setAttribute("aria-modal", "true");
+    if (!el._modal?.closing) el._restoreFocus?.blur();
+    el._focusOnReopen = null;
     this.root.append(el);
     if (this.viewportDialogs) {
       this.raise(el);
@@ -6717,6 +6747,7 @@ class Player {
     if (el._leaving) return;
     this.endNavShader(this.root);
     this.endPresentation(el);
+    const restoreFocus = !el.inert && !el._modal?.closing;
     el._leaving = true;
     const motion = this.modalMotion(el);
     // Through its `transitionShader`: pictured as it shows, then gone under it at once.
@@ -6738,8 +6769,7 @@ class Player {
     }
     this.scopeFocus();
     this.syncHistorySoon();
-    const restore = el._restoreFocus;
-    if (restore?.isConnected && !this.topModal()) restore.focus({ preventScroll: true });
+    if (restoreFocus) this.restoreModalFocus(el);
     if (shader) return;
     setTimeout(() => {
       if (el._leaving) {
@@ -6763,7 +6793,6 @@ class Player {
     if (layers.has(el)) return;
     layers.add(el);
     if (layers.size > 1) return;
-    this.viewportPageRelease = lockViewportPage(this.root);
     if (window.parent === window) return;
     const root = this.root, box = root.getBoundingClientRect();
     const properties = ["position", "left", "top", "width", "height", "transform", "transform-origin"];
@@ -6835,10 +6864,7 @@ class Player {
 
   releaseFrame(el) {
     this.frameLayers?.delete(el);
-    if (!this.frameLayers?.size) {
-      this.frameSession?.close();
-      this.viewportPageRelease?.(); this.viewportPageRelease = null;
-    }
+    if (!this.frameLayers?.size) this.frameSession?.close();
   }
 
   raise(el) {
@@ -6887,9 +6913,20 @@ class Player {
    * screen reader: what lies under it is inert. */
   scopeFocus() {
     const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
+    if (this.viewportDialogs && top) {
+      this.viewportPageRelease ??= lockViewportPage(this.root);
+    } else {
+      this.viewportPageRelease?.();
+      this.viewportPageRelease = null;
+    }
     for (const child of this.root.children) {
       if (child === this.live || child.classList.contains("nsh-error")) continue;
-      child.inert = (child._kind === "modal" && !!child._leaving) || (!!top && child !== top);
+      const modal = child._kind === "modal";
+      if (modal) {
+        if (child === top) child.setAttribute("aria-modal", "true");
+        else child.removeAttribute("aria-modal");
+      }
+      child.inert = child !== top && (modal || !!top);
     }
   }
 

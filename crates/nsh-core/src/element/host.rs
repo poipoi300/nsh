@@ -1476,6 +1476,12 @@ impl Modal {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
     }
 
+    /// The app is animating the modal out before removing it (web).
+    /// The browser releases its focus scope and stops routing input to it.
+    pub fn closing(self, closing: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(closing, |v: bool| Prop::Modal(ModalProp::Closing(v)))
+    }
+
     /// The user tried to close it (Escape or back, a backdrop press, a
     /// swipe down), whether or not it closed: leave it out of the view
     /// (its region) to close it.

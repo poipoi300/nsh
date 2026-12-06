@@ -525,6 +525,8 @@ pub struct ModalConfig {
     pub close_on_backdrop_press: bool,
     /// Swiping a sheet down closes it natively (`closeOnSwipe`).
     pub close_on_swipe: bool,
+    /// Web: the app is animating the modal out before removing it.
+    pub closing: bool,
     /// The window it shows in (desktops): [`crate::ROOT_ID`], the main
     /// window, or the root of the app's window of its own that holds it
     /// (a dialog opened from a `<Window>`'s content shows over that
@@ -543,6 +545,7 @@ impl Default for ModalConfig {
             close_on_escape: true,
             close_on_backdrop_press: true,
             close_on_swipe: true,
+            closing: false,
             window: crate::ROOT_ID,
         }
     }
