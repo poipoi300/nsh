@@ -30,7 +30,10 @@ use nsh_core::{
     prelude::*,
 };
 
-use crate::otp_input::{diff, digit, echoed, utf16_len};
+use crate::{
+    numeric::{TextCorrection, splice},
+    otp_input::{diff, digit, echoed, utf16_len},
+};
 
 /// The smallest unit a [`TimeField`] edits (`gpui-base`'s
 /// `TimePrecision`).
@@ -424,6 +427,7 @@ pub(crate) fn field(
     // The value bound to the native field, including the correction sent
     // after an edit. The platform can still be ahead of this value.
     let text_now = signal(untracked(shown));
+    let native_correction = stored(None::<TextCorrection>);
     let correction = stored(None::<Spawned<()>>);
     let echoes = stored(Vec::<String>::new());
     let focused = signal(false);
@@ -480,16 +484,28 @@ pub(crate) fn field(
             if let Some(task) = correction.replace(None) {
                 task.cancel();
             }
+            let pending = native_correction.replace(None);
             let (deleted, inserted) = match previous {
                 Some(before) => {
                     let (deleted, inserted) = diff(before, text);
                     (deleted > 0, inserted)
                 }
                 None => {
-                    // Legacy reports have only the new text. Use the formatted
-                    // value and preserve the matching suffix so that a deletion
-                    // in the middle does not look like new digits.
-                    let (removed, inserted) = crate::numeric::splice(&untracked(shown), text);
+                    // A value-only report can come from the uncorrected widget.
+                    // Prefer its last raw text only if the correction is still
+                    // current and the report is a strictly smaller, real edit.
+                    let shown = untracked(shown);
+                    let (mut removed, mut inserted) = splice(&shown, text);
+                    if let Some(pending) = pending.filter(|edit| shown == edit.corrected) {
+                        let (raw_removed, raw_inserted) = splice(&pending.raw, text);
+                        let shown_size =
+                            shown[removed.clone()].chars().count() + inserted.chars().count();
+                        let raw_size = pending.raw[raw_removed.clone()].chars().count()
+                            + raw_inserted.chars().count();
+                        if raw_size != 0 && raw_size < shown_size {
+                            (removed, inserted) = (raw_removed, raw_inserted);
+                        }
+                    }
                     (!removed.is_empty(), inserted)
                 }
             };
@@ -509,6 +525,7 @@ pub(crate) fn field(
             // run of its own, so the binding sends it even when the time is
             // the same.
             let now = untracked(shown);
+            native_correction.replace(TextCorrection::new(text, &now));
             text_now.set(text.to_owned());
             let task = spawn(async move {
                 text_now.set(now.clone());

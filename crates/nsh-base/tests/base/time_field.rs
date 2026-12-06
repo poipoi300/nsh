@@ -238,6 +238,60 @@ fn text_only_minute_digit_builds_on_the_formatted_time() {
 }
 
 #[test]
+fn text_only_edits_of_equal_size_use_the_formatted_time() {
+    let mut app = start(props());
+    app.press("text:30").unwrap();
+    let input = app.screen().id("label:Start time").unwrap();
+    let control = app.engine().control();
+    control.dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "09:35".into(),
+            count: 1,
+        },
+    );
+    app.wait_until("minute corrected", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Start time") == Ok(Some("09:05"))
+    })
+    .unwrap();
+    // This inserts 3 into the formatted time or 0 into the raw report.
+    control.dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "09:035".into(),
+            count: 2,
+        },
+    );
+    see(&mut app, "Log: 09:05:00 09:53:00");
+}
+
+#[test]
+fn text_only_edit_after_a_step_uses_the_new_time() {
+    let mut app = start(props());
+    app.press("text:30").unwrap();
+    app.press_key("3").unwrap();
+    app.press_key("up").unwrap();
+    app.wait_until("minute stepped", nsh_testing::WAIT, |screen| {
+        screen.input_text("label:Start time") == Ok(Some("09:04"))
+    })
+    .unwrap();
+    let input = app.screen().id("label:Start time").unwrap();
+    // Replacing 04 with 3 is shorter against the stale 09:303, where it
+    // looks like a deletion. The step has superseded that correction.
+    app.engine().control().dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "09:3".into(),
+            count: 2,
+        },
+    );
+    see(&mut app, "Log: 09:03:00 09:04:00 09:03:00");
+}
+
+#[test]
 fn text_only_range_deletion_after_a_skipped_correction_clears_the_minute() {
     // The native widget still showed "09:303". Deleting the selected "30"
     // leaves "09:3", which is also a deletion of one digit from "09:03".
@@ -498,4 +552,43 @@ fn moving_between_segments_and_the_focus_draws_no_segment_again() {
     app.wait_for("text:31").unwrap();
     app.idle(Duration::from_millis(50)).unwrap();
     assert_eq!(renders(), 4, "the minute drawn again");
+}
+
+#[test]
+fn text_only_end_edits_after_a_skipped_correction_change_the_time_once() {
+    let mut out = Vec::new();
+    for (segment, raw, text, expected) in [
+        ("text:30", "09:303", "09:3035", "09:03:00 09:35:00"),
+        ("text:30", "09:303", "09:30", "09:03:00 09:00:00"),
+        ("text:09", "09:301", "09:3015", "01:30:00 15:30:00"),
+        ("text:09", "09:301", "09:30", "01:30:00 00:30:00"),
+    ] {
+        let mut app = start(props());
+        app.press(segment).unwrap();
+        let input = app.screen().id("label:Start time").unwrap();
+        let control = app.engine().control();
+        control.dispatch_event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: raw.into(),
+                count: 1,
+            },
+        );
+        app.app.idle(Duration::from_millis(40)).unwrap();
+        let control = app.engine().control();
+        control.dispatch_event(
+            input,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.into(),
+                count: 2,
+            },
+        );
+        app.app.idle(Duration::from_millis(40)).unwrap();
+        out.push((format!("{raw} -> {text}"), log(&app), expected));
+    }
+    for (what, got, expected) in &out {
+        assert_eq!(got, expected, "{what}");
+    }
 }
