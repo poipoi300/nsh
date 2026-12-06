@@ -385,8 +385,9 @@ report it:
 A step first applies the batches that came since the last one (they belong to it), then, on the system's clock, has
 the engine run what the step sent (`EngineControl::flush`, again while the batches applied send more back:
 `Headless::caught_up`), so an engine slower than the quiet window still finishes a step before the next one acts, and
-waits until the app is quiet for 100 ms and no native animation runs that ends by itself (2 s at most); on a manual
-clock it asks instead of waiting (below). Native animations that loop forever (a
+waits until the app is quiet for 100 ms and no native animation runs that ends by itself (10 s at most). A system-clock
+step fails if the engine does not acknowledge its input within that deadline. On a manual clock the driver asks
+instead of waiting (below). Native animations that loop forever (a
 spinner: a loop without `iterations`, `Graph::is_finishing`) run in the background: their values move with the app's
 time, and no step or wait waits for them, as a browser's test runner does not wait for an infinite CSS animation. It fails, with the texts on screen (bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters of rendered output), when it cannot be taken, and when the app threw meanwhile
 (`MountSink::report`: an exception that escaped a callback, a bundle that did not load, a stopped VM; an asset's
@@ -411,8 +412,8 @@ to other threads that has not woken the engine yet (file I/O, a task awaiting a 
 waits for what it shows. A wait for the screen (`wait_until`, so `waitFor`) moves the clock a frame at a time
 (`Headless::wait_frame`), looking after each frame, by its timeout at most; `FRAME_LOOK` gives work the clock does not
 bring (such as a route's JS function) 1 ms of real time to arrive. Once the clock has moved by the timeout, it waits
-for the rest of that real-time deadline for work from outside the app. The 2 s settle limits stay, `waitFor` timeouts
-remain real time, and quiet detection stays real time. `Headless::set_viewport` and
+for the rest of that real-time deadline for work from outside the app. Manual-clock settle keeps its 2 s real-time
+and virtual-time limits, and quiet detection stays real time. `Headless::set_viewport` and
 `set_environment` change the window and the environment while the app runs, as a rotation or a system setting does.
 
 Headless runs play the platform's part NSH's protocol defines, and refuse what only a real platform does

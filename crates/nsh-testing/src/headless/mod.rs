@@ -90,9 +90,10 @@ use crate::{
 pub const WAIT: Duration = Duration::from_secs(5);
 /// How long the app must render nothing after a step for it to be done.
 const QUIET: Duration = Duration::from_millis(100);
-/// How long a step waits for the app to be quiet at most: an app with a
-/// running timer or animation never is.
-const SETTLE: Duration = Duration::from_secs(2);
+/// A system-clock step can wait out a delayed engine turn under load.
+const SYSTEM_SETTLE: Duration = Duration::from_secs(10);
+/// On the manual clock, keep the cap on both virtual and real time.
+const MANUAL_SETTLE: Duration = Duration::from_secs(2);
 /// How long [`Headless::idle`] may take at most.
 const MAX_IDLE: Duration = Duration::from_secs(10);
 /// How far a scroll moves per display frame, in points.
@@ -565,17 +566,17 @@ impl Headless {
 
     /// Has the engine run everything sent to it and due now, its batches
     /// sent ([`EngineControl::flush`]): whether it is idle, nothing left to
-    /// run and no request in flight. False if it took until `deadline`.
-    fn flush(&self, deadline: Instant) -> bool {
+    /// run and no request in flight. `None` if it took until `deadline`.
+    fn flush(&self, deadline: Instant) -> Option<bool> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.engine.control().flush(move |idle| {
             let _ = tx.send(idle);
         });
         match rx.recv_deadline(deadline) {
-            Ok(idle) => idle,
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => false,
+            Ok(idle) => Some(idle),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
             // A gone engine sends nothing more.
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => true,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => Some(true),
         }
     }
 
@@ -1360,7 +1361,7 @@ impl Headless {
                 continue;
             }
             let applied = self.applied;
-            let idle = self.flush(end);
+            let idle = self.flush(end).unwrap_or(false);
             self.drain();
             if self.applied != applied || self.wants_frames() || !self.errors.is_empty() {
                 continue;
@@ -1378,21 +1379,30 @@ impl Headless {
         }
     }
 
-    /// Applies batches until the app is done with a step, or for 2 s at
-    /// most (an app updating all the time never is): false if the limit
-    /// ended it. On the system's clock it is done once the engine has
-    /// handled what the step sent ([`Headless::caught_up`]) and then no
-    /// batch came for 100 ms and no native animation that ends by itself
-    /// runs; on a manual clock, as soon as the engine says it is idle
-    /// ([`EngineControl::flush`]), without waiting.
+    /// Applies batches until the app is done with a step. False if it
+    /// reaches the limit (10 s on the system clock, 2 s on a manual clock)
+    /// or the engine stalls. On the system clock the app is done when the
+    /// engine handles the input, then no batch comes for 100 ms and no
+    /// finite native animation runs. On a manual clock it can return as
+    /// soon as the engine reports idle ([`EngineControl::flush`]).
     pub fn settle(&mut self) -> bool {
+        self.settle_step().unwrap_or(false)
+    }
+
+    fn settle_step(&mut self) -> Result<bool, String> {
         if self.clock.is_manual() {
-            self.idle_on_manual_clock(SETTLE)
-        } else {
-            let end = Instant::now() + SETTLE;
-            self.caught_up(end);
-            self.quiet(QUIET, end.saturating_duration_since(Instant::now()))
+            return Ok(self.idle_on_manual_clock(MANUAL_SETTLE));
         }
+        let end = Instant::now() + SYSTEM_SETTLE;
+        if !self.caught_up(end) {
+            return Err(format!(
+                "the engine did not respond within {} s while settling `{}`; {}",
+                SYSTEM_SETTLE.as_secs(),
+                self.step,
+                self.on_screen()
+            ));
+        }
+        Ok(self.quiet(QUIET, end.saturating_duration_since(Instant::now())))
     }
 
     /// On the system's clock: has the engine run what was sent to it
@@ -1402,15 +1412,16 @@ impl Headless {
     /// that ends a step is then counted from there, so an engine taking
     /// longer than [`QUIET`] over a step does not end it early, with the
     /// next step acting on the screen as it was before.
-    fn caught_up(&mut self, end: Instant) {
+    fn caught_up(&mut self, end: Instant) -> bool {
         while !self.exited && self.errors.is_empty() && Instant::now() < end {
             let applied = self.applied;
-            self.flush(end);
+            let answered = self.flush(end).is_some();
             self.drain();
-            if self.applied == applied {
-                return;
+            if !answered || self.applied == applied {
+                return answered;
             }
         }
+        true
     }
 
     /// The step `idle`: applies batches until none comes for `quiet`, or
@@ -1441,11 +1452,18 @@ impl Headless {
         Ok(())
     }
 
-    /// Settles after a step, answers the dialogs it showed (unless the
-    /// caller answers them), and fails if the app threw.
-    fn done(&mut self) -> Result<(), String> {
-        self.settle();
+    /// A step can continue while the app is still rendering. The engine
+    /// must acknowledge its input on the system clock.
+    fn settle_and_check(&mut self) -> Result<(), String> {
+        let settled = self.settle_step();
         self.check()?;
+        settled.map(|_| ())
+    }
+
+    /// Settles after a step, answers the dialogs it showed (unless the
+    /// caller answers them), and fails if the app threw or stalled.
+    fn done(&mut self) -> Result<(), String> {
+        self.settle_and_check()?;
         loop {
             match (&mut self.dialogs, self.screen.pending_dialog()) {
                 (_, None) | (Dialogs::Caller, _) => {}
@@ -1455,8 +1473,7 @@ impl Headless {
                         _ => default_answer(dialog)?,
                     };
                     self.answer(answer)?;
-                    self.settle();
-                    self.check()?;
+                    self.settle_and_check()?;
                     continue;
                 }
             }
@@ -1466,8 +1483,7 @@ impl Headless {
                 (Picks::Handler(handler), Some((_, request))) => handler(&request),
             };
             self.pick(files)?;
-            self.settle();
-            self.check()?;
+            self.settle_and_check()?;
         }
     }
 
@@ -2964,6 +2980,77 @@ mod tests {
         // `QUIET` each at least.
         let took = started.elapsed();
         assert!(took < QUIET * STEPS, "{took:?}");
+    }
+
+    #[test]
+    fn settle_on_the_system_clock_waits_for_a_delayed_engine_turn() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<Tally>())).unwrap();
+        app.first_render().unwrap();
+        // Keep the engine from reaching the next input for longer than the old deadline.
+        let (entered, blocked) = crossbeam_channel::bounded(1);
+        app.engine.control().flush(move |_| {
+            let _ = entered.send(());
+            std::thread::sleep(Duration::from_millis(2500));
+        });
+        blocked.recv_timeout(WAIT).unwrap();
+        app.press("Add").unwrap();
+        assert!(
+            app.shows("Count: 1"),
+            "press returned before the engine handled it"
+        );
+    }
+
+    #[test]
+    fn settle_on_the_system_clock_reports_a_blocked_engine() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<Tally>())).unwrap();
+        app.first_render().unwrap();
+        let (entered, blocked) = crossbeam_channel::bounded(1);
+        let (release, resume) = crossbeam_channel::bounded::<()>(0);
+        app.engine.control().flush(move |_| {
+            let _ = entered.send(());
+            let _ = resume.recv_timeout(Duration::from_secs(30));
+        });
+        blocked.recv_timeout(WAIT).unwrap();
+        let result = app.press("Add");
+        drop(release);
+        let error = result.unwrap_err();
+        eprintln!("{error}");
+        assert!(
+            error.contains("press(Add)") && error.contains("engine did not respond"),
+            "{error}"
+        );
+    }
+
+    #[component]
+    fn ThreeSecondsOfFrames() -> impl IntoElement {
+        let done = signal(false);
+        view()
+            .child(text(move || if done.get() { "Done" } else { "Ready" }))
+            .child(text("Frames").on_press(move || {
+                spawn(async move {
+                    let start = next_frame().await;
+                    while next_frame().await.duration_since(start) < Duration::from_secs(3) {}
+                    done.set(true);
+                });
+            }))
+    }
+
+    #[test]
+    fn settle_on_the_manual_clock_caps_frame_time_at_two_seconds() {
+        let mut config = EngineConfig::new(Root::of::<ThreeSecondsOfFrames>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let start = app.clock().now();
+        app.press("Frames").unwrap();
+        let advanced = app.clock().now().duration_since(start);
+        assert!(
+            (Duration::from_secs(2)..Duration::from_secs(2) + FRAME).contains(&advanced),
+            "{advanced:?}"
+        );
+        assert!(app.shows("Ready"));
+        app.wait(Duration::from_millis(1100)).unwrap();
+        assert!(app.shows("Done"));
     }
 
     /// An avatar that falls back to initials when its picture fails, and a
