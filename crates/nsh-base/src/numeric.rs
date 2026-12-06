@@ -221,6 +221,12 @@ pub(crate) fn normalize_number_text(text: &str) -> String {
 pub(crate) fn rebase_edit(previous: &str, current: &str, corrected: &str) -> String {
     let (correction, replacement) = splice(previous, corrected);
     let (edit, inserted) = splice(previous, current);
+    // An edit inside the corrected span cannot be aligned with it. Leave
+    // the native text for the field to validate. An insertion at the start
+    // of the span can still be projected.
+    if edit.start < correction.end && correction.start < edit.end {
+        return current.to_owned();
+    }
     let project = |offset| {
         if offset < correction.start {
             offset
@@ -403,16 +409,22 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "overlapping edits and corrections need alignment within the corrected span"]
-    fn rebasing_a_digit_replacement_over_two_skipped_corrections_keeps_it_once() {
+    fn an_edit_inside_two_skipped_corrections_preserves_the_native_text() {
         let first = TextCorrection::new("1２", "12").unwrap();
         let second = rebase_edit(&first.raw, "1２a", &first.corrected);
         assert!(!is_number_text(&normalize_number_text(&second)));
         // The correction now spans "２a". Its splice cannot say that the
-        // corrected "2" corresponds to "２", so replay currently inserts an
-        // extra "2" when the next edit replaces just "２".
+        // corrected "2" corresponds to "２". Leave the edit as reported
+        // so the field can refuse the rejected letter.
         let edit = rebase_edit("1２a", "12a", "12");
-        assert_eq!(normalize_number_text(&edit), "12");
+        assert_eq!(edit, "12a");
+    }
+
+    #[test]
+    fn edits_outside_a_corrected_span_are_projected() {
+        for (current, expected) in [("152a", "152"), ("125a", "125"), ("12a5", "125")] {
+            assert_eq!(rebase_edit("12a", current, "12"), expected, "{current}");
+        }
     }
 
     #[test]

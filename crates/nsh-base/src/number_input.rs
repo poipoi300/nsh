@@ -229,7 +229,8 @@ impl Ctl {
 
     /// The field's text changed: kept when it is a number or on the way to
     /// one (other keyboards' digits and signs made ASCII), else the field
-    /// goes back to its text.
+    /// goes back to its text. A value-only report after a skipped correction
+    /// is refused as long as it still contains the rejected letter.
     fn edit(self, previous: Option<&str>, typed: &str) {
         let correction = self.correction.replace(None);
         let native_correction = self.native_correction.replace(None);

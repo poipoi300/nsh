@@ -475,6 +475,37 @@ fn text_only_invalid_replacements_keep_the_applied_correction() {
 }
 
 #[test]
+fn text_only_edits_with_a_rejected_letter_keep_the_number() {
+    let mut app = start(controlled(Some(12.0)));
+    app.type_text("label:Quantity", "a").unwrap();
+    assert_eq!(field(&app), "12");
+
+    let input = app.screen().id("label:Quantity").unwrap();
+    let control = app.engine().control();
+    control.dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "12a5".into(),
+            count: 2,
+        },
+    );
+    app.idle(std::time::Duration::from_millis(40)).unwrap();
+    assert_eq!(field(&app), "12");
+    assert!(app.screen().shows("Changes"));
+
+    control.dispatch_event(
+        input,
+        EventKind::ChangeText,
+        EventPayload::Text {
+            text: "125".into(),
+            count: 3,
+        },
+    );
+    app.wait_for("text:Changes 125").unwrap();
+}
+
+#[test]
 fn an_applied_correction_does_not_turn_a_later_invalid_paste_into_a_digit() {
     let mut app = start(controlled(Some(12.0)));
     app.type_text("label:Quantity", "a").unwrap();
@@ -558,4 +589,39 @@ fn a_readonly_input_takes_no_typing_or_step() {
     assert!(app.type_text("label:Quantity", "1").is_err());
     assert_eq!(field(&app), "5");
     assert!(app.shows("Changes"));
+}
+
+/// Both corrections were skipped after typing a full-width digit and a letter.
+#[test]
+fn edits_inside_two_skipped_corrections_preserve_the_number() {
+    for (what, text) in [
+        ("replace ２ with 2", "12a"),
+        ("replace ２ with 5", "15a"),
+        ("delete ２", "1a"),
+        ("delete a", "1２"),
+    ] {
+        let mut app = start(controlled(Some(1.0)));
+        let input = app.screen().id("label:Quantity").unwrap();
+        let control = app.engine().control();
+        for (count, previous, now) in [(1, "1", "1２"), (2, "1２", "1２a"), (3, "1２a", text)] {
+            control.dispatch_event(
+                input,
+                EventKind::ChangeText,
+                EventPayload::TextEdit {
+                    previous: previous.into(),
+                    text: now.into(),
+                    count,
+                },
+            );
+        }
+        app.idle(std::time::Duration::from_millis(40)).unwrap();
+        let changes = app
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|text| text.starts_with("Changes "))
+            .unwrap();
+        assert_eq!(changes, "Changes 12", "{what}");
+        assert_eq!(field(&app), "12", "{what}");
+    }
 }
